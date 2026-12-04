@@ -4220,11 +4220,58 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
+    EFFORT_ORDER = ("low", "medium", "high", "xhigh")
+
+    def effort_levels(self) -> tuple | None:
+        """The reasoning efforts this model's template renders, found once by rendering a one-line chat at each
+        (Qwen 4's takes xhigh, high, low and off and raises on any other); None when the template cannot be probed."""
+        levels = getattr(self, "_effort_levels", False)
+        if levels is not False:
+            return levels
+        probe = [{"role": "user", "content": "x"}]
+        try:
+            self.template.render(probe, tools=None, add_generation_prompt=True)
+        except Exception:   # noqa: BLE001 - a template that needs more than this: no probing, efforts as given
+            self._effort_levels = None
+            return None
+        ok = []
+        for level in self.EFFORT_ORDER:
+            try:
+                self.template.render(probe, tools=None, add_generation_prompt=True, enable_thinking=True,
+                                     reasoning_effort=level)
+                ok.append(level)
+            except Exception:   # noqa: BLE001 - the template refuses this level
+                pass
+        self._effort_levels = tuple(ok)
+        return self._effort_levels
+
+    def fit_effort(self, kwargs: dict) -> dict:
+        """The request's thinking settings in the form the template takes.  "off" / "none" as a reasoning_effort
+        (chat_template_kwargs pass it as given) is thinking off, enable_thinking false: Qwen 4's template renders
+        that as its "off" effort and raises on enable_thinking true beside reasoning_effort "off".  A level the
+        template does not render is the nearest one it does, the higher on a tie: an OpenAI client's "medium" is
+        "high" for Qwen 4, whose levels are low, high and xhigh."""
+        effort = kwargs.get("reasoning_effort")
+        if effort is None:
+            return kwargs
+        key = str(effort).strip().lower()
+        if key in ("off", "none"):
+            out = {k: v for k, v in kwargs.items() if k != "reasoning_effort"}
+            out["enable_thinking"] = False
+            return out
+        levels = self.effort_levels() if key in self.EFFORT_ORDER else None
+        if not levels or key in levels:
+            return kwargs
+        want = self.EFFORT_ORDER.index(key)
+        best = min(levels, key=lambda lv: (abs(self.EFFORT_ORDER.index(lv) - want), -self.EFFORT_ORDER.index(lv)))
+        return {**kwargs, "reasoning_effort": best}
+
     def render_prompt(self, messages, tools, kwargs) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
         keeps it - and its effort follows in a short system turn right before the answer (thinking off: the template's
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
+        kwargs = self.fit_effort(kwargs)
         # thinking unless asked off, as the server counts it (encode_prompt): said to the template, since Unsloth's
         # Qwen3.5-9B template thinks only when enable_thinking is given true (the others think unless it is false)
         kwargs = {"enable_thinking": True, **kwargs}

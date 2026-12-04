@@ -33,6 +33,8 @@ from pathlib import Path
 from urllib.parse import unquote
 
 import jinja2
+import jinja2.ext
+import jinja2.nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 LOGGER = logging.getLogger(__name__)
@@ -42,6 +44,18 @@ LOGGER = logging.getLogger(__name__)
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
     client gets a 400 with the template's message instead of a dropped connection (#365)."""
+
+
+class GenerationBlock(jinja2.ext.Extension):
+    """transformers' `{% generation %} ... {% endgeneration %}` (its AssistantTracker: the assistant tokens of
+    return_assistant_tokens_mask), which Qwen 4's template wraps each assistant body in: rendered as its body here,
+    as transformers renders it when no mask is asked for."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return jinja2.nodes.Scope(body, lineno=lineno)
 
 
 class ChatTemplate:
@@ -58,7 +72,7 @@ class ChatTemplate:
             return datetime.datetime.now().strftime(fmt)
 
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                            extensions=["jinja2.ext.loopcontrols"])
+                                            extensions=["jinja2.ext.loopcontrols", GenerationBlock])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         env.globals["strftime_now"] = strftime_now
