@@ -61,6 +61,38 @@ Speed on the B65, with experts beyond its VRAM in pinned RAM:
 One 200-token run decoded at 1.1 tok/s and did not reproduce. In that run the adaptive tier sent most windows to the
 CPU pool; the cause is not known.
 
+## Measured on an Intel Arc Pro B60 (24 GB), UD-IQ4_XS
+
+Unsloth's Qwen4-35B-A3B UD-IQ4_XS (two shards, 32 GB with the PLE table). Every routed expert of the 40 trunk layers
+fits in the B60's VRAM (10,240 slots, 16.25 GiB; 10,496 and 16.77 GiB with the MTP layer's), so no expert is read
+over PCIe while decoding. The prompts are the first 512, 8,192 and 32,768 tokens of a text (XeMaya's own
+documents); greedy decoding; `--max-context` 4096 for the 512-token prompt, 16,384 and 40,960 for the longer ones,
+so the QSA selection is on in every run. The prompt runs in decode windows (the code at 27fb0f344 with the fix
+below).
+
+| Run | Speed |
+|---|---|
+| Prompt, 512 tokens | 136 tok/s (112-115 with the MTP layer loaded) |
+| Prompt, 8,192 tokens | 63.6 tok/s (128.7 s) |
+| Prompt, 32,768 tokens | 61.9 tok/s (529.6 s) |
+| Decode after 512 tokens, no drafts (`--spec 0`) | 52.7 tok/s |
+| Decode after 512 tokens, `--spec 3` (the default) | 53.9 tok/s: 57.6% of drafts accepted, 2.14 tokens a window |
+| Decode after 512 tokens, `--spec 4` | 45.2 tok/s: 42.3% accepted, 2.26 tokens a window |
+| Decode after 8,192 / 32,768 tokens, no drafts | 37.8 / 38.1 tok/s |
+
+Peak VRAM (the B60's used memory, sampled every 2 s): 19.2 GiB without the MTP layer and 20.1 GiB with it at 4,096
+cells; 19.5 GiB at 16,384 and 20.6 GiB at 40,960 cells. Peak host RSS: 19.4 to 20.1 GB at 4,096 cells, 22.9 GB at
+16,384 and 27.2 GB at 40,960 (the experts' pinned copy is 16.8 GB of it). Greedy output is identical with `--spec`
+0, 1, 3 and 4. `--spec 1` drafts nothing (one token a window).
+
+Before the fix, this file stopped at the first draft window of 3 or more tokens: the MTP layer's `eh_proj` input
+has hc rows a token, and the rows were quantized in one launch, which takes at most 8. Why the Q8_K_XL run above with
+`--spec 4` did not stop is not established.
+
+For comparison (not measured here): llama.cpp b12973's SYCL backend on the same B60 with the same file (262K slot,
+10 expert layers on the CPU, q8_0 K/V) decodes at about 47 tok/s and reads a prompt at about 157 tok/s at 160K
+context, and aborts during MTP drafting.
+
 ## Not verified, or not done
 
 - Other quantizations (only UD-Q8_K_XL has run), and the separate `mtp-*.gguf`.
