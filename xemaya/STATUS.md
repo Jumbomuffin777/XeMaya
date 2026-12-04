@@ -11,6 +11,56 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-03: issues #2-#5, Qwen 4 (server side), Engram tables, Inkling recognition (not on a GPU)
+
+Every item below was checked on the CPU device and with model headers only. **No GPU run was made: all GPU behaviour
+is unverified.** Details: [QWEN4.md](QWEN4.md), [ENGRAM.md](ENGRAM.md), [INKLING.md](INKLING.md).
+
+- **#2 (DeepSeek special tokens):** `token_bytes` returns CONTROL and USER_DEFINED tokens as their UTF-8 text
+  (llama.cpp's rule) instead of mapping each character through the byte table. DeepSeek's U+FF5C tokens made it
+  raise, so every reply failed in `loop_guard` and DSML tool calls failed. Tests: `tools/test_strata_tokenizer.py`
+  (`SpecialTokenBytes`) and `serve/test_special_token_text.py` (detokenizer, loop guard, tool guard on DSML). They fail
+  with the reported `KeyError` without the fix.
+- **#3 (IQ1_S experts):** the GPU expert kernels now take IQ1_S as the down projection (`native_expert_supported`,
+  `launch_native_down<19>`), and the load error names each projection's type. On the CPU device, parity at DeepSeek's
+  expert shape 5120 x 2304 has 0 failures for iq1_s/iq1_s, iq1_m/iq1_m and iq1_s/iq2_xxs (new CTest entries). The model
+  catalog now reports a file as not ready when its expert types have no GPU kernel. The IQ1_M file was not run on a GPU
+  (**unverified**).
+- **#4 (copy-engine CAT error on a B60):** not reproduced, and the cause is not established. Hardening: the adaptive
+  tier's asynchronous copies read only this GPU's host USM or a range registered on this GPU (`copy_registered`, per
+  blob), never pageable memory. `XEMAYA_SWAP_ASYNC=0` routes every swap through pinned staging, so a reporter can
+  tell whether these copies are involved. The issue stays open.
+- **#5 (deepseek41 options):** an explicit `--spec N` (N >= 2) for a model with no MTP layer the engine runs is refused
+  with that reason, where before it was silently inert. `--prompt-cache*` and `--batch` are still refused, and the
+  message now names what this path does instead: the conversation cache with the prompt-end checkpoint, and one
+  request at a time.
+- **Qwen 4:** recognized (catalog family `qwen4`, state unsupported; the engine's geometry guard names it). Done on the
+  server side:
+  - the `qwen4` pre-tokenizer, matching the published token IDs;
+  - the model's own chat template (`{% generation %}`);
+  - per-request `reasoning_effort` fitted to the template's levels (off/low/high/xhigh), `enable_thinking` and
+    `preserve_thinking`;
+  - compact-reasoning and tool-call parsing.
+
+  **Qwen 4 inference is not implemented**: the qwen4exp engine path has Qwen3.8-Flash-Next's geometry built in
+  (QWEN4.md has the port plan).
+- **Engram:**
+  - `--ple FILE` / `--shard FILE[,...]` fill a split model's slot from another file (checked with DeepSeek-V4.1's IQ4_NL
+    table as shard 6 of 6);
+  - `--engram auto|ram|lock|mmap` places the table in host memory and reports its residency at load;
+  - the table's shard is no longer dropped from the page cache at start;
+  - the catalog finds, validates and chooses tables.
+
+  Speed with each placement: **unverified**.
+- **Inkling:** recognized by the catalog (unsupported). Upstream's Inkling engine is not ported (INKLING.md).
+- **Regression run:**
+  - Python: serve + tools, 1288 passed, 28 skipped, 0 failed (1260 passed before).
+  - CTest on the CPU device: 107 of 117 passed and 2 were skipped (`engram_table_test`, added later, passes on its
+    own). Of the 8 failures, moss_dit_parity, qsa_dense_attn_parity, gr_parity and the hadamard iq3_xxs/iq4_nl parity
+    fail the same way at `8fa414166` (built and run there). pinned_shared_test and elementwise_parity need Level Zero's
+    host registration, and expert_parity and pool_test need a pack, so they cannot run on the CPU device.
+  - `ds41_parity` passes.
+
 ## 2026-11-12: 0.1.0-beta.1 is published (read this first)
 
 The tag `xemaya-0.1.0-beta.1` (commit `4f0374c19`), GitHub's latest release, not a pre-release: the owner asked for
