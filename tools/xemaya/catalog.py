@@ -31,11 +31,12 @@ import os
 import pathlib
 import re
 import sys
+from struct import error as struct_error
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
-from gguf_inspect import Reader, Source
+from gguf_inspect import GGML_TYPES, Reader, Source, inspect
 
 # general.architecture -> what XeMaya does with it.  `state` and `note` are the record of xemaya/STATUS.md: a family
 # is "verified" once the engine agreed with a reference on the Arc cards.
@@ -64,6 +65,40 @@ FAMILIES = {
                 "(2-4 tok/s decode): 30% of its experts do not fit in VRAM. No tool calls, vision or drafting yet.",
         "args": ["--layer-split", "auto", "--mmap-experts", "--spec", "0"], "unreleased": True},
 }
+# Inkling (inkling2, and inkling2_loop for its looped-core layout): upstream Strata runs it in a separate engine
+# (engine/src/inkling2, `strata-inkling`, with a SYCL backend for Arc); XeMaya has not ported that engine yet
+# (xemaya/INKLING.md), so its files are listed with the reason and not offered to start.
+INKLING = {
+    "family": "inkling", "label": "Inkling", "state": "unsupported", "tools": True, "reasoning": True,
+    "vision": True, "draft": False,
+    "note": "Recognised; XeMaya has no Inkling engine yet (upstream Strata's strata-inkling is not ported).",
+    "args": [],
+    "requires": "an Inkling engine (upstream Strata's strata-inkling, not yet in XeMaya: xemaya/INKLING.md)"}
+FAMILIES["inkling2"] = INKLING
+FAMILIES["inkling2_loop"] = INKLING
+# qwen4exp is two models' architecture: Qwen3.8-Flash-Next (the shape the engine's qwen4exp path is built for:
+# core/layout.hpp's ModelGeometry, 2560 wide, 48 layers, 24 query heads) and Qwen 4 (Qwen4-35B-A3B: 2048 wide, 40
+# layers, 16 heads, 256 experts, fused projections).  A qwen4exp file of any other shape is listed under this entry,
+# never as Qwen3.8: the engine refuses it at load (geometry_from_spec), so the catalog does too.
+QWEN38_SHAPE = {"embedding_length": 2560, "trunk_layers": 48, "attention.head_count": 24}
+QWEN4 = {
+    "family": "qwen4", "label": "Qwen 4", "state": "unsupported", "tools": True, "reasoning": True,
+    "vision": True, "draft": True,
+    "note": "Recognised (qwen4exp at Qwen 4's shape, its Engram table and its tokenizer); the engine's GPU path for "
+            "this shape is not implemented yet, so it is listed and not offered to start.",
+    "args": [],
+    "requires": "the engine's Qwen 4 path (qwen4exp at {shape}; the engine runs qwen4exp at Qwen3.8-Flash-Next's "
+                "2560 x 48 layers only)"}
+# The Engram (per-layer n-gram) table: one tensor, in a shard of its own in the two-shard layout (unsloth's Qwen 4,
+# ISTA-DASLab's DeepSeek-V4.1).  Read by row from the file mapping, never put in VRAM.  Its row is 128 values (Qwen 4)
+# or the Engram head width (DeepSeek-V4.1), so only types with blocks of 32 or fewer values can store it: the
+# K-quants (256) cannot (unsloth's engram README), and the engine reads it through ggml's host dequantizers.
+ENGRAM_TENSOR = "per_layer_token_embd.weight"
+ENGRAM_TYPES = {"F32": 1, "F16": 1, "BF16": 1, "Q8_0": 32, "Q5_0": 32, "Q5_1": 32, "Q4_0": 32, "Q4_1": 32,
+                "IQ4_NL": 32}
+# The table chosen when the model's own is absent (XEMAYA_ENGRAM_TYPES overrides, most preferred first): Q8_0 is
+# within 0.5% of BF16 at half its size and is the one table two instances of different quants can share.
+ENGRAM_PREFERENCE = ["Q8_0", "Q5_1", "IQ4_NL", "BF16"]
 # A family marked "unreleased" is in the source and not in a release: it is listed only where XEMAYA_UNRELEASED=1
 # is set (development).  MiniMax-M3.1 is held back from 0.1.0-alpha.1: slow, and one run ended in a GPU engine reset.
 if os.environ.get("XEMAYA_UNRELEASED") != "1":
@@ -110,17 +145,216 @@ def slug(text):
     return re.sub(r"-+", "-", re.sub(r"[^a-z0-9.]+", "-", text.lower())).strip("-")
 
 
+TYPE_IDS = {v: k for k, v in GGML_TYPES.items()}
+
+
+def type_id(name):
+    """A ggml type id from gguf_inspect's name for it ("IQ1_S", or "type<N>" for one it does not name)."""
+    if name in TYPE_IDS:
+        return TYPE_IDS[name]
+    return int(name[4:]) if name.startswith("type") and name[4:].isdigit() else -1
+
+
+# The engine's GPU expert kernels, as strata::kernels::native_expert_supported (src/kernels/xe/iq_kernels.cpp) answers
+# it: the engine refuses a layer it has no kernel for at load ("no expert kernel for MoE layer N's types"), so the
+# catalog does not call such a file ready (#3).  Keep the two in step; test_catalog.py pins the cases.
+_IN_IQ_GEMM = {16, 17, 18, 19, 20, 21, 22, 23, 29, 42} | set(range(144, 150))
+_GU_OTHER = {12, 13, 14, 8, 6, 2, 3, 10, 11}
+_DOWN = {20, 23, 42, 6, 7, 8, 2, 3, 14, 10, 11, 12, 13, 16, 17, 18, 21, 22, 29, 19} | set(range(144, 150))
+
+
+def _qk(t):
+    return 32 if t in (20, 6, 7, 8, 2, 3) else 64 if t == 42 else 128 if 144 <= t <= 149 else 256
+
+
+def gpu_expert_supported(gu, d, n_embd, n_ff, up=-1):
+    if up >= 0 and up != gu:   # gate and up of different types: each as a gate/up type of its own
+        return (up != 30 and gu != 30 and gpu_expert_supported(gu, d, n_embd, n_ff)
+                and gpu_expert_supported(up, d, n_embd, n_ff))
+    if gu == 30 or d == 30:    # BF16: both sides
+        return gu == 30 and d == 30 and n_embd > 0 and n_ff > 0 and n_embd % 32 == 0 and n_ff % 32 == 0
+    gu_ok = gu != 20 if gu in _IN_IQ_GEMM else gu in _GU_OTHER
+    return (gu_ok and d in _DOWN and n_embd > 0 and n_ff > 0 and n_embd % _qk(gu) == 0 and n_ff % _qk(d) == 0
+            and n_embd % 256 == 0)
+
+
+_EXPERTS = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down|gate_up)_exps\.weight$")
+
+
+def expert_gaps(tensors):
+    """The MoE layers whose expert types the engine has no GPU kernel for: [(layer, gate, up, down, n_embd, n_ff)]."""
+    layers = {}
+    for t in tensors:
+        m = _EXPERTS.match(t["name"])
+        if m:
+            layers.setdefault(int(m.group(1)), {})[m.group(2)] = t
+    gaps = []
+    for layer in sorted(layers):
+        p = layers[layer]
+        gate, up, down = p.get("gate") or p.get("gate_up"), p.get("up") or p.get("gate_up"), p.get("down")
+        if gate is None or up is None or down is None:
+            gaps.append((layer, "missing", "missing", "missing", 0, 0))
+            continue
+        n_embd = int(gate["dims"][0])
+        n_ff = int(gate["dims"][1]) // (2 if "gate" not in p else 1)
+        if not gpu_expert_supported(type_id(gate["type"]), type_id(down["type"]), n_embd, n_ff, type_id(up["type"])):
+            gaps.append((layer, gate["type"], up["type"], down["type"], n_embd, n_ff))
+    return gaps
+
+
+def describe_gaps(gaps):
+    by = {}
+    for layer, g, u, d, ne, nf in gaps:
+        by.setdefault((g, u, d, ne, nf), []).append(layer)
+    parts = []
+    for (g, u, d, ne, nf), layers in by.items():
+        where = f"blk.{layers[0]}" + (f" and {len(layers) - 1} more" if len(layers) > 1 else "")
+        parts.append(f"{where}: gate {g}, up {u}, down {d} at {ne} x {nf}")
+    return f"GPU expert kernels for {len(gaps)} MoE layers' types (" + "; ".join(parts) + ")"
+
+
+def qwen4exp_shape(meta):
+    arch = "qwen4exp"
+    trunk = int(meta.get(f"{arch}.block_count") or 0) - int(meta.get(f"{arch}.nextn_predict_layers") or 0)
+    return {"embedding_length": int(meta.get(f"{arch}.embedding_length") or 0), "trunk_layers": trunk,
+            "attention.head_count": int(meta.get(f"{arch}.attention.head_count") or 0)}
+
+
+def family_of(arch, meta):
+    """The catalog entry of a file: qwen4exp by its shape (Qwen3.8-Flash-Next's, else Qwen 4's entry), the rest by
+    architecture."""
+    if arch == "qwen4exp" and arch in FAMILIES and qwen4exp_shape(meta) != QWEN38_SHAPE:
+        s = qwen4exp_shape(meta)
+        fam = dict(QWEN4)
+        fam["requires"] = QWEN4["requires"].format(shape=f"{s['embedding_length']} x {s['trunk_layers']} layers")
+        return fam
+    return FAMILIES.get(arch)
+
+
+def split_keys(meta):
+    return (int(meta.get("split.no") or 0), int(meta.get("split.count") or 0), int(meta.get("split.tensors.count") or 0))
+
+
+def engram_rows(meta, arch):
+    """The table's rows the model's own keys give (the sum of its heads' vocabularies), or 0 when they do not."""
+    sizes = meta.get(f"{arch}.ple.head_vocab_sizes")
+    return int(sum(sizes)) if isinstance(sizes, list) and sizes else 0
+
+
+def engram_width(meta, arch):
+    return int(meta.get(f"{arch}.embedding_length_per_layer_input") or 0)
+
+
+def engram_check(table, meta, arch, n_shards, slot):
+    """Why `table` (a header from inspect) cannot be this model's Engram shard `slot` (0-based), or "" when it can: the
+    single tensor of the right name, width and rows, a type that can store it, and the split keys of that slot (as
+    llama.cpp checks a --ple file)."""
+    ts = table["tensors"]
+    if len(ts) != 1 or ts[0]["name"] != ENGRAM_TENSOR:
+        return f"not an Engram table (holds {len(ts)} tensors)"
+    t = ts[0]
+    if t["type"] not in ENGRAM_TYPES:
+        return f"its type {t['type']} cannot store the table or has no host dequantizer"
+    width, rows = engram_width(meta, arch), engram_rows(meta, arch)
+    if width and int(t["dims"][0]) != width:
+        return f"rows of {t['dims'][0]} values, the model reads {width}"
+    # the heads' vocabularies end to end, padded (Qwen 4's to a multiple of 512: 160,003,086 -> 160,003,584 rows)
+    if rows and not rows <= int(t["dims"][1]) < rows + 4096:
+        return f"{t['dims'][1]} rows, the model's n-gram heads need {rows}"
+    no, count, total = split_keys(table["meta"])
+    want_total = int(meta.get("split.tensors.count") or 0)
+    if count != n_shards or no != slot or (want_total and total != want_total):
+        return (f"declares itself shard {no + 1} of {count} ({total} tensors), the model's table is shard "
+                f"{slot + 1} of {n_shards} ({want_total} tensors)")
+    return ""
+
+
+def engram_candidates(first):
+    """Files that may hold an Engram table for the model of `first`: beside it or its folder, or in an `engram/` folder
+    there (unsloth's layout: <repo>/<quant>/ and <repo>/engram/*.gguf_file; ISTA-DASLab's: <repo>/*Engram*.gguf)."""
+    seen, out = set(), []
+    for d in (first.parent, first.parent / "engram", first.parent.parent, first.parent.parent / "engram"):
+        if not d.is_dir():
+            continue
+        for p in sorted(d.iterdir()):
+            name = p.name.lower()
+            if p.is_file() and ("engram" in name or "ngram" in name) and (name.endswith(".gguf") or
+                                                                          name.endswith(".gguf_file")):
+                rp = p.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    out.append(p)
+    return out
+
+
+def engram_preference():
+    env = os.environ.get("XEMAYA_ENGRAM_TYPES", "")
+    return [t.strip().upper() for t in env.split(",") if t.strip()] or ENGRAM_PREFERENCE
+
+
+def mem_available():
+    try:
+        for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
 def describe(first, configs, engine):
     try:
         meta = header(first)
     except (OSError, ValueError, KeyError, IndexError) as e:
         return {"path": str(first), "error": f"unreadable header: {e}"}
     arch = meta.get("general.architecture")
-    fam = FAMILIES.get(arch)
+    fam = family_of(arch, meta)
     if fam is None:
         return None
     files = shards_of(first)
-    missing_files = [str(f) for f in files if not f.is_file()]
+    tables = []
+    for f in files:
+        try:
+            tables.append(inspect(str(f)) if f.is_file() else None)
+        except (OSError, ValueError, KeyError, IndexError, struct_error) as e:
+            return {"path": str(f), "error": f"unreadable header: {e}"}
+    # the Engram table: in which shard, which file, and the tables that can stand in for it (--ple)
+    engram = None
+    has_ple = any(k.startswith((f"{arch}.ple.", f"{arch}.engram.")) for k in meta)
+    slot = next((i for i, t in enumerate(tables) if t and any(x["name"] == ENGRAM_TENSOR for x in t["tensors"])), None)
+    absent = [i for i, t in enumerate(tables) if t is None]
+    if slot is None and has_ple and len(absent) == 1:
+        slot = absent[0]   # the one shard missing is the table's: another file may stand in for it
+    if has_ple and slot is not None:
+        own = tables[slot]
+        tabs = []
+        for p in engram_candidates(first):
+            try:
+                h = inspect(str(p))
+            except (OSError, ValueError, KeyError, IndexError, struct_error):
+                continue
+            if h["tensors"] and h["tensors"][0]["name"] == ENGRAM_TENSOR and len(h["tensors"]) == 1:
+                why = engram_check(h, meta, arch, len(files), slot)
+                tabs.append({"path": str(p), "type": h["tensors"][0]["type"], "bytes": p.stat().st_size,
+                             "compatible": not why, **({"reason": why} if why else {})})
+        engram = {"tensor": ENGRAM_TENSOR, "shard": slot + 1, "tables": tabs, "selected": None}
+        if own is not None:
+            t = next(x for x in own["tensors"] if x["name"] == ENGRAM_TENSOR)
+            engram.update(selected=str(files[slot]), type=t["type"], bytes=files[slot].stat().st_size,
+                          own=True, dims=[int(d) for d in t["dims"]])
+        else:
+            ok = [t for t in tabs if t["compatible"]]
+            pref = engram_preference()
+            ok.sort(key=lambda t: pref.index(t["type"]) if t["type"] in pref else len(pref))
+            if ok:
+                engram.update(selected=ok[0]["path"], type=ok[0]["type"], bytes=ok[0]["bytes"], own=False)
+        if engram["selected"] is not None:
+            # RAM-preferred: the table read through the page cache stays resident when the host has the room; the
+            # engine maps it read-only and shared, so two instances of the same file hold one copy
+            avail = mem_available()
+            engram["placement"] = "ram" if avail and avail >= engram["bytes"] + (16 << 30) else "mmap"
+    missing_files = [str(f) for i, f in enumerate(files) if not f.is_file()
+                     and not (engram and engram["selected"] and engram.get("own") is False and i == slot)]
     stem = SHARD.sub("", first.name).removesuffix(".gguf")
     mid = "xemaya-" + slug(stem)
     name = meta.get("general.name") or stem
@@ -130,10 +364,15 @@ def describe(first, configs, engine):
     # the context a start asks for by default: the K/V cache is VRAM the experts do not get
     default_ctx = min(trained or 32768, 32768)
     args = ["--native", str(first), "--max-context", str(default_ctx), *fam["args"]]
+    if engram and engram["selected"] and engram.get("own") is False:
+        args += ["--ple", engram["selected"]]
     out = {
         "id": mid, "name": f"{name}" + (f" · {quant}" if quant and quant not in name else ""),
         "family": fam["family"], "family_label": fam["label"], "architecture": arch, "quantization": quant,
-        "path": str(first), "files": len(files), "bytes": sum(f.stat().st_size for f in files if f.is_file()),
+        "path": str(first), "files": len(files),
+        "bytes": sum(f.stat().st_size for i, f in enumerate(files) if f.is_file()
+                      and not (engram and engram.get("own") is False and i == engram["shard"] - 1))
+        + (engram["bytes"] if engram and engram.get("own") is False and engram.get("bytes") else 0),
         "context_trained": trained, "context_default": default_ctx,
         # for a front-end that plans a hybrid segment: the blocks, and the floats a row has where they are cut
         "blocks": int(meta.get(f"{arch}.block_count") or 0), "embedding_length": int(meta.get(f"{arch}.embedding_length") or 0),
@@ -142,9 +381,19 @@ def describe(first, configs, engine):
                          "streaming": True, "draft": fam["draft"]},
         "engine_args": args, "ready": True, "missing": [],
     }
+    if engram is not None:
+        out["engram"] = engram
+        out["bytes_engram"] = engram.get("bytes") or 0
     if missing_files:
         out["ready"] = False
         out["missing"].append(f"{len(missing_files)} of {len(files)} model files")
+    gaps = expert_gaps([t for tab in tables if tab for t in tab["tensors"]])
+    if gaps:
+        out["ready"] = False
+        out["missing"].append(describe_gaps(gaps))
+    if fam.get("requires"):
+        out["ready"] = False
+        out["missing"].append(fam["requires"])
     if configs is not None:
         tok = configs / mid / "tokenizer"
         out["config"] = str(configs / f"{mid}.json")
@@ -264,7 +513,9 @@ def main():
         if a.units:
             write_units(models, a, configs)
     doc = {"service": "xemaya", "catalog_version": 1, "roots": roots, "engine": a.engine,
-           "families": sorted({v["family"] for v in FAMILIES.values()}), "models": models, "unreadable": skipped}
+           "families": sorted({v["family"] for v in FAMILIES.values()} | ({QWEN4["family"]} if "qwen4exp" in FAMILIES
+                                                                                       else set())),
+           "models": models, "unreadable": skipped}
     json.dump(doc, sys.stdout, indent=1 if a.pretty else None, ensure_ascii=False)
     sys.stdout.write("\n")
     return 0
