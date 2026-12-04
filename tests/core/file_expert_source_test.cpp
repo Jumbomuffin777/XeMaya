@@ -214,6 +214,23 @@ void test_complement_plan() {
     require(!make_cache_complement_plan(2, 3, {0, 5}, {}, {}, offsets, bytes, error), "zero-size layer accepted");
 }
 
+// XeMaya #4: the adaptive tier copies a blob asynchronously only when the blob lies inside a registration on that
+// GPU; a source with some registration (the RAM copy) and a blob outside it (the file mapping) is not enough.
+void test_range_registered() {
+    using strata::core::detail::range_registered;
+    static uint8_t complement[4096], mapping[4096];
+    const std::vector<std::tuple<int, const uint8_t*, size_t>> ranges = {{0, complement, 1024}, {1, complement, 4096}};
+    require(range_registered(ranges, 0, complement, 1024), "a blob filling the registration is registered");
+    require(range_registered(ranges, 0, complement + 512, 512), "a blob ending at the registration's end is registered");
+    require(!range_registered(ranges, 0, complement + 512, 513), "a blob past the registration's end is not");
+    require(!range_registered(ranges, 0, complement + 2048, 64), "a blob after the registration is not");
+    require(range_registered(ranges, 1, complement + 2048, 64), "the same blob on the GPU that registered all of it is");
+    require(!range_registered(ranges, 2, complement, 64), "a GPU with no registration has none");
+    require(!range_registered(ranges, 0, mapping, 64), "a blob of the file mapping is not registered (#4)");
+    require(!range_registered(ranges, 0, nullptr, 0), "no blob is not registered");
+    require(!range_registered({}, 0, complement, 64), "no registration at all");
+}
+
 void test_resident_lend_region() {
     using namespace strata::core::detail;
     // four slots (sizes 5, 3, 3, 5); the experts no slot holds take 10 bytes
@@ -540,6 +557,7 @@ int main(int argc, char** argv) {
         }
         test_complement_plan();
         test_resident_lend_region();
+        test_range_registered();
         test_resident_exchange();
         test_wait_for_ram();
         test_cgroup_memory_budget();

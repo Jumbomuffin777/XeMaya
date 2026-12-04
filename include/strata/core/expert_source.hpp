@@ -43,6 +43,7 @@
 #include <utility>
 #include <string>
 #include <algorithm>
+#include <tuple>
 #include <vector>
 
 namespace strata::kernels::cpu {
@@ -148,6 +149,11 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
 /// (nothing to say).  upstream 8c80a3ba.
 std::string page_cache_hint(const std::string& meminfo_text);
 
+/// XeMaya (#4): whether [p, p + n) lies wholly inside one of `ranges` that is registered on `device` (the
+/// (device, start, bytes) of each registration).  A blob outside every registration is pageable memory to that GPU.
+bool range_registered(const std::vector<std::tuple<int, const uint8_t*, size_t>>& ranges, int device, const void* p,
+                      size_t n);
+
 }  // namespace detail
 
 
@@ -209,6 +215,16 @@ public:
     /// Whether every blob device_alias names is registered on engine device `device` (register_on), which a CUDA or
     /// HIP GPU's kernels then read in place (gpu::kernels_read_host).
     virtual bool registered_on(int device) const { (void) device; return false; }
+    /// XeMaya (#4): whether the `n` bytes at `p` (a blob() of this source) lie in memory registered for device copies
+    /// on engine device `device` - the only host memory a copy engine may read asynchronously.  registered_on says a
+    /// registration exists; blob() can still give a blob outside it (the file mapping, when an expert is in neither the
+    /// RAM copy nor an exchange buffer, of a source that is not staged), pageable memory whose pages the kernel may
+    /// reclaim while a copy reads them.  Hardening made while investigating #4 (a copy-engine CAT error on an Arc B60);
+    /// not shown to be that fault's cause.
+    virtual bool copy_registered(int device, const void* p, size_t n) const {
+        (void) device; (void) p; (void) n;
+        return false;
+    }
     /// Disk sessions: the files this source read its experts from, as (role, path), resolved by the loader itself
     /// - the pack's experts.bin, or every GGUF tensor native_experts.txt named, per layer and role
     /// ("expert blk.L.ffn_up").  Filled by open(); empty before.
@@ -584,6 +600,7 @@ public:
     /// reserve_exchanges); released by close().
     bool register_on(int device, std::string& err) override;
     bool registered_on(int device) const override;
+    bool copy_registered(int device, const void* p, size_t n) const override;
     FileExpertSource() = default;
     ~FileExpertSource() override;
     FileExpertSource(const FileExpertSource&) = delete;
@@ -1007,6 +1024,7 @@ private:
     std::vector<Exchange> staged_;
     uint8_t* xstage_ = nullptr;               ///< exchange buffers, `xstage_cap_ x xstage_blob_`
     std::vector<std::pair<int, std::vector<void*>>> stage_reg_;   ///< register_on: a device, its registrations
+    std::vector<std::tuple<int, const uint8_t*, size_t>> stage_ranges_;   ///< the same, as (device, start, bytes)
     bool xstage_pinned_ = false;
     int xstage_dev_ = 0;                      ///< the engine device whose host USM holds pinned exchange buffers
     int64_t xstage_cap_ = 0;
@@ -1037,6 +1055,7 @@ class ArenaExpertSource : public ExpertSource {
 public:
     bool register_on(int device, std::string& err) override;
     bool registered_on(int device) const override;
+    bool copy_registered(int device, const void* p, size_t n) const override;
     ArenaExpertSource() = default;
     ~ArenaExpertSource() override;
     ArenaExpertSource(const ArenaExpertSource&) = delete;

@@ -82,6 +82,17 @@ struct PinnedArena {
             if (o.first == device) return true;
         return false;
     }
+    /// XeMaya (#4): whether [p, p + n) lies inside what register_on registered on `device`: the registered pieces,
+    /// which a capped registration (STRATA_ARENA_PIN_GIB) leaves short of the whole arena.
+    bool registered_range(int device, const void* p, size_t n) const {
+        if (!registered_on(device)) return false;
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (const auto& pc : pieces_) {
+            const auto* s = static_cast<const uint8_t*>(pc.first);
+            if (b >= s && n <= pc.second && (size_t) (b - s) <= pc.second - n) return true;
+        }
+        return false;
+    }
 
     /// The one registered mapping (a private one with layer bounds) moved into host USM blocks, one per layer of its
     /// bytes plus `pad`, as the `host_usm` constructor makes them: GPU kernels can then read it (a registration for

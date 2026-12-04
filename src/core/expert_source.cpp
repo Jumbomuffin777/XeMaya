@@ -437,6 +437,15 @@ bool resident_pin_fits(uint64_t copy, uint64_t in_place, uint64_t headroom, uint
     return fits;
 }
 
+bool range_registered(const std::vector<std::tuple<int, const uint8_t*, size_t>>& ranges, int device, const void* p,
+                      size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    if (b == nullptr) return false;
+    for (const auto& [dev, s, bytes] : ranges)
+        if (dev == device && b >= s && n <= bytes && (size_t) (b - s) <= bytes - n) return true;
+    return false;
+}
+
 std::string page_cache_hint(const std::string& meminfo_text) {
     const auto kib = [&](const char* key) -> uint64_t {
         std::istringstream in(meminfo_text);
@@ -993,7 +1002,12 @@ bool FileExpertSource::register_on(int device, std::string& err) {
         regs.push_back(p);
     }
     stage_reg_.emplace_back(device, std::move(regs));
+    for (const auto& [p, n] : blocks) stage_ranges_.emplace_back(device, (const uint8_t*) p, n);
     return true;
+}
+
+bool FileExpertSource::copy_registered(int device, const void* p, size_t n) const {
+    return detail::range_registered(stage_ranges_, device, p, n);
 }
 
 bool FileExpertSource::pin_by_device(std::vector<uint64_t>& offsets, std::vector<ComplementChunk>& chunks,
@@ -1060,6 +1074,7 @@ void FileExpertSource::close() {
         for (void* p : o.second) strata::gpu::host_unregister_on(o.first, p);
     }
     stage_reg_.clear();
+    stage_ranges_.clear();
     inputs_.clear();
     if (!complement_chunks_.empty()) {
         for (const ComplementChunk& c : complement_chunks_) (void) strata::gpu::free(c.host);
@@ -3811,6 +3826,10 @@ bool ArenaExpertSource::register_on(int device, std::string& err) {
 
 bool ArenaExpertSource::registered_on(int device) const {
     return arena_ != nullptr && static_cast<PinnedArena*>(arena_)->registered_on(device);
+}
+
+bool ArenaExpertSource::copy_registered(int device, const void* p, size_t n) const {
+    return arena_ != nullptr && static_cast<PinnedArena*>(arena_)->registered_range(device, p, n);
 }
 
 bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads,

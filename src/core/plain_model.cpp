@@ -3288,6 +3288,7 @@ bool PlainModel::save_profile(const std::string& path, std::string& err) const {
 // counts) replaces the least-routed resident one when it leads by 1.5, or takes a free slot; at most adapt_swaps a
 // round, the largest gains first; then the counts decay.  Runs between windows, so no window reads a slot it changes.
 bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
+    const OnDevice here(dev_);   // XeMaya #4: this stage's GPU is the current one (the swaps' host USM test reads it)
     const int64_t L = n_moe_, E = spec_.n_expert;
     // with a layer split the stages share the RAM copy's exchange buffers, and a commit takes every staged exchange:
     // the other stages' copies land first (their rounds come a few windows apart, so they have as a rule)
@@ -3355,11 +3356,25 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
         }
         // from the pinned RAM copy on the copy stream, beside the next windows: the evicted expert is out of the plan
         // already, and the new one goes in once the copy is done (settle_swaps); else read into a slot and wait
+        // XeMaya (#4 hardening): asynchronously only from memory the copy engine may read - this GPU's host USM, or a
+        // range registered on this GPU.  registered_on (some registration exists) let through a blob outside every
+        // registration: an unstaged source's file mapping (experts.bin), pageable memory the kernel may reclaim during
+        // the copy.  Such a blob takes the pinned staging path (fill_slot(s)): the CPU reads the mapping, the copy
+        // engine pinned memory only.  (A GGUF source is staged: its other blobs are transient and staged already.)
+        // Host USM counts only where this GPU's runtime owns it (gpu::kernels_read_host): another GPU's host USM is
+        // an unknown pointer to this GPU's context unless registered on it.  XEMAYA_SWAP_ASYNC=0 sends every swap
+        // through the staging path (a diagnostic for #4: whether the copy engine's reads from RAM are involved).
+        static const bool async_ok = [] {
+            const char* v = std::getenv("XEMAYA_SWAP_ASYNC");
+            return v == nullptr || std::strcmp(v, "0") != 0;
+        }();
         const uint8_t* hb = src_->transient(w.layer, w.in) ? nullptr : src_->blob(w.layer, w.in);
-        if (hb != nullptr && (strata::gpu::is_host_usm(hb) || (dev_ >= 0 && src_->registered_on(dev_)))) {
+        const size_t hb_bytes = (size_t) k::cpu::expert_layout().blob_bytes(w.layer);
+        if (async_ok && hb != nullptr &&
+            (strata::gpu::kernels_read_host(hb) || (dev_ >= 0 && src_->copy_registered(dev_, hb, hb_bytes)))) {
             auto& f = free_[(size_t) w.layer];
             const int32_t slot = f.back();
-            if (!strata::gpu::copy_async(cache_.device_slot(slot), hb, k::cpu::expert_layout().blob_bytes(w.layer),
+            if (!strata::gpu::copy_async(cache_.device_slot(slot), hb, hb_bytes,
                                          swap_cs_)) {
                 err = std::string("plain model: the adaptive tier's copy: ") + strata::gpu::last_error();
                 return false;
