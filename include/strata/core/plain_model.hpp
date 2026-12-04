@@ -427,6 +427,17 @@ private:
         const float* router_b = nullptr;                      // F32 [n_expert]
         W idx_q, idx_k;
         const float *idx_q_norm = nullptr, *idx_k_norm = nullptr;
+        // XeMaya, Qwen 4 (q4_, plain_qwen4.cpp): the hyper-connections' mixers before the mixer and before the FFN,
+        // the GDN's fused products, and the PLE module of its layer
+        struct Hc {
+            const float* norm = nullptr;   ///< F32 [hc * n_embd]: one RMS norm a stream, each its own weights
+            W down_inject, up;             ///< [hc n_embd -> hc_lr + hc] (the head's: hc_lr), [hc_lr -> hc n_embd]
+        } hc_attn, hc_ffn;
+        W qkvz, ba;                        ///< attn_qkv_gate (qkv | z), ssm_beta_alpha (beta | alpha)
+        bool ple = false;
+        W ple_key, ple_value;              ///< [16 x 128 -> hc n_embd], [16 x 128 -> n_embd]
+        const float *ple_norm_key = nullptr, *ple_norm_query = nullptr, *ple_norm_conv = nullptr;   // F32 [hc n_embd]
+        const float* ple_conv = nullptr;   ///< F32 [hc n_embd][conv_kernel]
     };
     /// stream_blocks: each block's matrices in the mapped file (W::data set as the block is bound), and their source
     struct Streamed {
@@ -473,6 +484,36 @@ private:
     /// The MTP layer over T rows: the embeddings staged in m_emb_, the trunk's rows in mtp_h_; the last row's normed
     /// output into mtp_h_'s first row (the next draft step's input) and its logits.
     bool record_mtp(int T, strata::gpu::Stream cs, std::string& err);
+    // XeMaya, Qwen 4 (plain_qwen4.cpp)
+    /// Its shapes, and the context the dense attention is the model's own for (QSA's indexer not built)
+    bool q4_check(std::string& err);
+    bool load_q4_block(const GgufModel& m, int64_t l, Block& b, std::string& err);
+    /// The head's mixer, the streams' buffers, the PLE table and the conv's history
+    bool load_q4(std::string& err);
+    /// y [T][n_out] = w x [T][n_in] (`quantize`: x's q8_1 into xq_ first, for a quantized w)
+    void q4_proj(const W& w, const float* x, float* y, int T, bool quantize, strata::gpu::Stream cs);
+    /// hn_ (and its q8_1 in xq_) from the streams xw_ through mixer `h`; its inject into `inject` [T][hc]
+    void q4_mix(const Block::Hc& h, float* inject, int T, strata::gpu::Stream cs);
+    /// hn_ from the streams through the output mixer (the final norm's place)
+    void q4_head(int T, strata::gpu::Stream cs);
+    /// The PLE module of block `b` into the streams (the rows q4_rows staged)
+    void q4_ple(const Block& b, int T, strata::gpu::Stream cs);
+    /// The window's tokens into the sequence's (the n-grams), and the PLE rows of each when this stage has the layer
+    bool q4_rows(const int32_t* tokens, int T, int64_t pos, std::string& err);
+    /// The attention shapes with the file's indexer (plain_model.cpp's attn_shapes for Qwen 4)
+    strata::kernels::QsaShapes q4_shapes() const;
+    /// QSA past top_k cells: the indexer's keys and queries, the selection, the attention over each row's cells into
+    /// attn_ (block `b`, attention index `a`; qcur_ and the cache written)
+    void q4_attention(const Block& b, int64_t a, int T, strata::gpu::Stream cs);
+    /// XEMAYA_Q4_TRACE: the window's rows at a point of block l into the trace (a development aid), and its file
+    void q4_trace(int64_t l, int point, const float* src, int64_t width, int T, strata::gpu::Stream cs);
+    void q4_trace_dump(int T, int64_t pos) const;
+    /// A hyper-connection head mixer (no inject) of T rows x into hn_ (the output mixer's or the MTP layer's)
+    void q4_head_of(const Block::Hc& h, const float* x, int T, strata::gpu::Stream cs);
+    /// The MTP layer's head mixer (nextn.hc_head_*, prefix p "blk.<n_layer>.nextn.")
+    bool load_q4_mtp(const GgufModel& m, const std::string& p, std::string& err);
+    /// The MTP layer's window for Qwen 4 (record_mtp's)
+    bool q4_record_mtp(int T, strata::gpu::Stream cs, std::string& err);
     /// Launches a window's graph (or its segments) and answers its `rings` rings, MoE layers layers[0 ..].
     bool launch_serve(strata::gpu::Graph* g, std::vector<strata::gpu::Graph*>& segs, int64_t rings,
                       const int64_t* layers, int T, std::string& err);
@@ -810,6 +851,39 @@ private:
     /// norms, a partly rotated key), leading blocks with a dense FFN, a sigmoid router with a selection bias, a shared
     /// expert without a gate, swiglu-oai everywhere, and the sparse attention (MSA) in the blocks that route
     bool mm_ = false;
+    /// XeMaya: Qwen 4 (qwen4exp at runtime shapes; llama.cpp's qwen4exp.cpp at 74e7f4465) in this block, plain_qwen4.cpp:
+    /// qwen35moe's blocks inside hyper-connections, the GDN's fused products and sigmoid gate, the PLE n-gram module
+    bool q4_ = false;
+    int64_t q4_hc_ = 0, q4_lr_ = 0;
+    Block::Hc q4_out_;                 ///< the output mixer (output_hc_*: no inject)
+    float *xw_ = nullptr, *q4_xn_ = nullptr, *q4_li_ = nullptr, *q4_lo_ = nullptr, *q4_g_ = nullptr,
+          *q4_inj_a_ = nullptr, *q4_inj_f_ = nullptr, *q4_qz_ = nullptr;   ///< the streams [T][hc][n_embd] and the mixers'
+    const uint8_t* q4_tab_ = nullptr;  ///< the PLE table in the mapping (this stage has the PLE layer), its rows' form
+    size_t q4_tab_row_ = 0;
+    uint64_t q4_tab_rows_ = 0;
+    int q4_tab_type_ = -1;
+    float q4_tab_scale_ = 1.0f;
+    float *h_q4ple_ = nullptr, *m_q4ple_ = nullptr;   ///< mapped: the window's PLE rows [T][16 x 128]
+    float *q4_ple_e_ = nullptr, *q4_key_ = nullptr, *q4_val_ = nullptr, *q4_qn_ = nullptr, *q4_gate_ = nullptr,
+          *q4_gated_ = nullptr;
+    float* q4_ring_ = nullptr;         ///< the PLE conv's normed rows by position (mod q4_ring_rows_), [R][hc n_embd]
+    int64_t q4_ring_rows_ = 0;
+    int32_t *h_q4tok_ = nullptr, *m_q4tok_ = nullptr;   ///< mapped: the sequence's tokens (the PLE's n-grams)
+    // QSA's selection (a context past top_k + ratio - 1 cells): per attention block the indexer's raw keys in a ring by
+    // position and the pooled keys by block; the window's rows
+    bool q4_sel_ = false;
+    int64_t q4_pos_extra_ = 0;         ///< positions a token past the (NH + NKV + 1) the stage writes: the indexer's
+    std::vector<float*> q4_iraw_, q4_ipool_;
+    int64_t q4_iring_rows_ = 0, q4_max_blocks_ = 0, q4_cap_ = 0;
+    float *q4_dead_ = nullptr, *q4_ik_ = nullptr, *q4_iqr_ = nullptr, *q4_iq_ = nullptr, *q4_pmean_ = nullptr,
+          *q4_prow_ = nullptr, *q4_scores_ = nullptr;
+    int32_t* q4_ids_ = nullptr;
+    uint16_t *q4_ks_ = nullptr, *q4_vs_ = nullptr;
+    float *h_q4tr_ = nullptr, *m_q4tr_ = nullptr;   ///< XEMAYA_Q4_TRACE's mapped rows
+    std::string q4_trace_path_;
+    Block::Hc q4_mtp_head_;            ///< the MTP layer's head mixer (nextn.hc_head_*)
+    float* q4_mtpin_ = nullptr;        ///< the MTP layer's eh_proj input, [max_t][hc][2 n_embd]
+    bool q4_in_mtp_ = false;           ///< stage() for the MTP layer: the trunk's tokens by position stay
     // MiniMax-M3's sparse attention (kernels/minimax.hpp): per attention block that routes, the indexer's keys a cell
     // (FP16 [max_cells][idx_key_length]); the window's indexer rows, block scores and selection
     std::vector<uint16_t*> mm_idx_;

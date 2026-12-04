@@ -88,6 +88,17 @@ std::string architecture(const std::string& path) {
     }
 }
 
+// XeMaya: a qwen4exp file the native engine runs (Qwen3.8-Flash-Next's built-in shape).  Any other qwen4exp file
+// (Qwen 4) runs in this engine.
+bool qwen4exp_native(const std::string& path) {
+    try {
+        const GgufModel m = GgufModel::open(path);
+        return strata::check_architecture(m.meta()).empty();
+    } catch (const std::exception&) {
+        return true;   // the native engine says what is wrong with it
+    }
+}
+
 // The tokens that end a generation: the GGUF's end-of-sequence, end-of-turn and end-of-message tokens it names
 std::vector<int32_t> eos_tokens(const std::string& path) {
     std::vector<int32_t> ids;
@@ -901,7 +912,7 @@ int plain_main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--native") == 0) gguf = argv[i + 1];
     if (gguf.empty()) return -1;
     const std::string arch = architecture(gguf);
-    if (arch.empty() || arch == "qwen4exp") return -1;
+    if (arch.empty() || (arch == "qwen4exp" && qwen4exp_native(gguf))) return -1;
     linkless_gpu_adapter();
 
     strata::core::PlainOptions opt;

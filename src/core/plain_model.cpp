@@ -47,6 +47,8 @@
 #include "strata/kernels/minimax.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/qwen4.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -172,10 +174,12 @@ bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_
     size_t at = 0;
     const TensorInfo* t = m.find(name, &at);
     // Q8_0 too (XeMaya: Project Maya's GLM-5.3-Flash files keep indexer.proj in Q8_0), widened exactly on the host
-    constexpr int kQ8_0 = 8;
-    if (t == nullptr || (t->type != kF32 && t->type != kBF16 && !(t->type == kQ8_0 && elements % 32 == 0)) ||
+    constexpr int kQ8_0 = 8, kF16 = 1;
+    if (t == nullptr ||
+        (t->type != kF32 && t->type != kBF16 && t->type != kF16 && !(t->type == kQ8_0 && elements % 32 == 0)) ||
         t->elements() != elements || !m.in_bounds(*t, at)) {
-        err = "plain model: " + name + " is missing, not F32, BF16 or Q8_0, or not " + std::to_string(elements) + " values";
+        err = "plain model: " + name + " is missing, not F32, BF16, F16 or Q8_0, or not " + std::to_string(elements) +
+              " values";
         return false;
     }
     const void* src = m.shard(at).tensor_data(*t);
@@ -187,6 +191,11 @@ bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_
             const uint32_t u = (uint32_t) h[i] << 16;
             std::memcpy(&wide[i], &u, 4);
         }
+        src = wide.data();
+    } else if (t->type == kF16) {   // XeMaya: Qwen 4's PLE conv, widened exactly
+        wide.resize(elements);
+        const auto* h = static_cast<const uint16_t*>(src);
+        for (uint64_t i = 0; i < elements; ++i) wide[i] = k::f32_from_f16(h[i]);
         src = wide.data();
     } else if (t->type == kQ8_0) {
         wide.resize(elements);
@@ -209,6 +218,7 @@ bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_
 }
 
 bool PlainModel::load_block(const GgufModel& m, int64_t l, Block& b, std::string& err) {
+    if (q4_) return load_q4_block(m, l, b, err);   // XeMaya: Qwen 4 (plain_qwen4.cpp)
     const ModelSpec& s = spec_;
     const bool q35 = s.arch == ModelArch::Qwen35Moe || s.arch == ModelArch::Qwen35;
     const uint64_t N = (uint64_t) s.n_embd, E = (uint64_t) s.n_expert;
@@ -679,11 +689,14 @@ bool PlainModel::split_auto_points(std::string& err) {
 bool PlainModel::load_qwen(std::string& err) {
     const ModelSpec& s = spec_;
     if (s.arch != ModelArch::Qwen35Moe && s.arch != ModelArch::Qwen3Moe && s.arch != ModelArch::Qwen35 &&
-        s.arch != ModelArch::MiniMaxM3) {
+        s.arch != ModelArch::MiniMaxM3 && s.arch != ModelArch::Qwen4Exp) {
         err = "plain model: " + s.arch_name + " is not run by this engine yet";
         return false;
     }
-    const bool q35 = s.arch == ModelArch::Qwen35Moe || s.arch == ModelArch::Qwen35;
+    // XeMaya: Qwen 4 (a qwen4exp file of another shape than the native engine's) is qwen35moe's blocks inside
+    // hyper-connections (plain_qwen4.cpp)
+    q4_ = s.arch == ModelArch::Qwen4Exp;
+    const bool q35 = s.arch == ModelArch::Qwen35Moe || s.arch == ModelArch::Qwen35 || q4_;
     dense_ = s.arch == ModelArch::Qwen35;
     // a dense model's decode windows with a graph or straight onto the stream, whichever is faster on this GPU: timed
     // on the first decode windows (stage_forward).  The graph is not always faster (Qwen3.5-9B's decode, 2026-10-27:
@@ -700,6 +713,7 @@ bool PlainModel::load_qwen(std::string& err) {
         return false;
     }
     if (opt_.encoder) opt_.spec = 0;   // no decode: no MTP layer, no drafts
+    if (q4_ && !q4_check(err)) return false;   // XeMaya: Qwen 4: its shapes, QSA selection past top_k cells
     mm_ = s.arch == ModelArch::MiniMaxM3;   // XeMaya
     has_gate_ = q35;
     has_shared_ = (q35 && !dense_) || mm_;
@@ -741,7 +755,7 @@ bool PlainModel::load_qwen(std::string& err) {
         }
         k::rope_scaling_set(rs);
     }
-    k::gdn_set_silu_gate(q35);
+    k::gdn_set_silu_gate(q35 && !q4_);   // XeMaya: Qwen 4's is a sigmoid (qwen4exp.cpp build_norm_gated)
     // XeMaya: MiniMax-M3's FFNs are llama.cpp's swiglu-oai (LLM_FFN_SWIGLU_OAI_MOE: alpha 1.702, limit 7); the routed
     // experts' kernels read it as a process setting (swiglu_clamp.hpp), before any graph
     if (mm_) k::expert_swiglu_set_oai(k::kSwigluOaiLimit);
@@ -771,7 +785,7 @@ bool PlainModel::load_qwen(std::string& err) {
     }
     if (last()) {   // the head: the last stage's (an encoder's states end at the final norm: no head)
         if ((!opt_.encoder && !upload(m, "output.weight", head_, err)) ||
-            !upload_f32(m, "output_norm.weight", (uint64_t) s.n_embd, out_norm_, err))
+            (!q4_ && !upload_f32(m, "output_norm.weight", (uint64_t) s.n_embd, out_norm_, err)))   // Qwen 4: load_q4
             return false;
         if (!opt_.encoder && (head_.n_in != s.n_embd || head_.n_out != n_vocab_)) {
             err = "plain model: output.weight's shape";
@@ -802,6 +816,7 @@ bool PlainModel::load_qwen(std::string& err) {
     // stage's
     {
         const std::string p = "blk." + std::to_string(s.n_layer) + ".nextn.";
+        // (XeMaya: Qwen 4's MTP layer reads the trunk's streams: plain_qwen4.cpp)
         model_mtp_ = opt_.spec >= 2 && q35 && s.n_nextn == 1 && m.find(p + "eh_proj.weight") != nullptr;
         has_mtp_ = model_mtp_ && last();
     }
@@ -810,14 +825,15 @@ bool PlainModel::load_qwen(std::string& err) {
         mtp_.attn = n_attn++;
         if (!load_block(m, s.n_layer, mtp_, err) || !upload(m, p + "eh_proj.weight", mtp_eh_, err) ||
             !upload_f32(m, p + "enorm.weight", N, mtp_enorm_, err) ||
-            !upload_f32(m, p + "hnorm.weight", N, mtp_hnorm_, err))
+            !upload_f32(m, p + "hnorm.weight", q4_ ? (uint64_t) (q4_hc_ * s.n_embd) : N, mtp_hnorm_, err) ||
+            (q4_ && !load_q4_mtp(m, p, err)))
             return false;
         if (mtp_eh_.n_in != 2 * s.n_embd || mtp_eh_.n_out != s.n_embd) {
             err = "plain model: the MTP layer's eh_proj has another shape";
             return false;
         }
         mtp_head_norm_ = out_norm_;
-        if (m.find(p + "shared_head_norm.weight") != nullptr &&
+        if (!q4_ && m.find(p + "shared_head_norm.weight") != nullptr &&
             !upload_f32(m, p + "shared_head_norm.weight", N, mtp_head_norm_, err))
             return false;
     }
@@ -828,7 +844,7 @@ bool PlainModel::load_qwen(std::string& err) {
     try {
         auto tune = [&](const Block& b) {
             for (const W* w : {&b.qkv, &b.z, &b.alpha, &b.beta, &b.ssm_out, &b.q, &b.k, &b.v, &b.o, &b.sh_gate, &b.sh_up,
-                               &b.sh_down})
+                               &b.sh_down, &b.qkvz, &b.hc_attn.up, &b.hc_ffn.up, &b.ple_key, &b.ple_value})
                 if (w->type == kBF16) k::bf16_gemv_fp32_mmvf_multi_tune(w->n_in, w->n_out, cs_);
         };
         for (int64_t l = lb_; l < le_; ++l) tune(blocks_[(size_t) l]);
@@ -979,18 +995,19 @@ bool PlainModel::load_qwen(std::string& err) {
     const uint64_t T = (uint64_t) opt_.max_t, NH = (uint64_t) s.n_head, HD = (uint64_t) s.key_length;
     const uint64_t NKV = (uint64_t) qs.n_head_kv, HV = (uint64_t) s.ssm_dt_rank, ZV = (uint64_t) s.ssm_d_inner;
     const uint64_t K = (uint64_t) s.n_expert_used, FS = (uint64_t) ffn_width();
-    hand_w_ = s.n_embd;
+    hand_w_ = q4_ ? s.hc * s.n_embd : s.n_embd;   // XeMaya: Qwen 4 hands its streams on
     if (!mapped(T * N * 4, (void**) &h_emb_, (void**) &m_emb_) ||
         !mapped(T * k::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) ||
-        !mapped(T * (NH + NKV + 1) * 4, (void**) &h_pos_, (void**) &m_pos_) ||   // (+ a position a token: MiniMax-M3)
+        !mapped(T * (NH + NKV + 1 + (uint64_t) q4_pos_extra_) * 4, (void**) &h_pos_, (void**) &m_pos_) ||   // (+ a position a token: MiniMax-M3)
         !mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) || !mapped(16, (void**) &h_prob_, (void**) &m_prob_) ||
-        (!first() && !mapped(T * N * 4, (void**) &h_in_, (void**) &m_in_)) ||
-        (!last() && !mapped(T * N * 4, (void**) &h_hand_, (void**) &m_hand_))) {
+        (!first() && !mapped(T * (uint64_t) hand_w_ * 4, (void**) &h_in_, (void**) &m_in_)) ||
+        (!last() && !mapped(T * (uint64_t) hand_w_ * 4, (void**) &h_hand_, (void**) &m_hand_))) {
         err = "plain model: mapped staging allocation failed";
         return false;
     }
     attn_scratch_floats_ = (int64_t) k::qsa_decode_attn_scratch_floats(opt_.max_cells, qs);
-    const uint64_t max_in = std::max<uint64_t>({N, ZV, NH * HD, FS, has_mtp_ ? 2 * N : 0});
+    const uint64_t max_in = std::max<uint64_t>({N, ZV, NH * HD, FS, has_mtp_ ? 2 * N : 0,
+                                                q4_ ? (uint64_t) (s.hc * s.n_embd) : 0});
     auto dev = [&](auto** p, uint64_t bytes) {
         void* d = nullptr;
         if (!strata::gpu::alloc_device(&d, (size_t) std::max<uint64_t>(bytes, 256))) return false;
@@ -1008,7 +1025,7 @@ bool PlainModel::load_qwen(std::string& err) {
             return false;
         }
     }
-    if (!dev(&step_, T * k::kStepCount * 4) || !dev(&pos_, T * (NH + NKV + 1) * 4) || !dev(&x_, T * N * 4) ||
+    if (!dev(&step_, T * k::kStepCount * 4) || !dev(&pos_, T * (NH + NKV + 1 + (uint64_t) q4_pos_extra_) * 4) || !dev(&x_, T * N * 4) ||
         !dev(&hn_, T * N * 4) || !dev(&mix_, T * N * 4) || !dev(&xq_, k::native_q8_1_bytes((int) max_in, (int) T)) ||
         !dev(&qkv_, T * (uint64_t) C * 4) || !dev(&craw_, (uint64_t) C * 4) || !dev(&hc_, T * (uint64_t) C * 4) ||
         !dev(&z_, T * ZV * 4) || !dev(&alpha_, T * HV * 4) || !dev(&beta_, T * HV * 4) || !dev(&gate_, T * HV * 4) ||
@@ -1018,10 +1035,11 @@ bool PlainModel::load_qwen(std::string& err) {
         !dev(&attn_scratch_, T * (uint64_t) attn_scratch_floats_ * 4) || !dev(&rlog_, T * E * 4) ||
         !dev(&ids_, T * K * 4) || !dev(&w_, T * K * 4) || !dev(&shared_, T * N * 4) || !dev(&sh_g_, (T + 4) * 4) ||
         !dev(&sh_gate_, T * FS * 4) || !dev(&sh_up_, T * FS * 4) || !dev(&moe_out_, T * N * 4) ||
-        !dev(&logits_, T * (uint64_t) n_vocab_ * 4) || (has_mtp_ && !dev(&mtp_h_, T * N * 4))) {
+        !dev(&logits_, T * (uint64_t) n_vocab_ * 4) || (has_mtp_ && !dev(&mtp_h_, T * (uint64_t) hand_w_ * 4))) {   // (hand_w_ is n_embd but for Qwen 4)
         err = "plain model: no VRAM for the window's buffers";
         return false;
     }
+    if (q4_ && !load_q4(err)) return false;   // XeMaya: Qwen 4's output mixer, streams and PLE
     if (!strata::gpu::stream_sync(cs_)) { err = "plain model: the uploads failed"; return false; }
     setup_int2();   // before the expert tier takes what VRAM is left
     if (!(dense_ ? open_dense(err) : open_experts(err))) return false;
@@ -2127,6 +2145,16 @@ std::vector<PlainModel::StatePart> PlainModel::state_parts(int64_t tokens) const
         }
         return parts;
     }
+    if (q4_) {   // XeMaya, Qwen 4: the PLE conv's history (by position) and the tokens (the n-grams)
+        if (q4_ring_ != nullptr) parts.push_back({q4_ring_, (size_t) (q4_ring_rows_ * q4_hc_ * s.n_embd) * 4});
+        parts.push_back({m_q4tok_, (size_t) tokens * 4});
+        const size_t ID = (size_t) s.idx_key_length;
+        for (size_t i = 0; i < q4_iraw_.size(); ++i) {   // the indexer: the raw keys' ring, the blocks the tokens close
+            if (q4_iraw_[i] == nullptr) continue;
+            parts.push_back({q4_iraw_[i], (size_t) q4_iring_rows_ * ID * 4});
+            parts.push_back({q4_ipool_[i], (size_t) (tokens / std::max<int64_t>(1, s.idx_kpool)) * ID * 4});
+        }
+    }
     // the attention layers (the MTP layer's too): the pages that hold the tokens, page by page in order (the page
     // table is the identity)
     const k::QsaShapes qs = attn_shapes(s, nkv_);
@@ -2391,6 +2419,12 @@ bool PlainModel::reset(std::string& err) {
                     (strata::gpu::memset(k_q_[i], 0, codes) && strata::gpu::memset(v_q_[i], 0, codes) &&
                      strata::gpu::memset(k_scale_[i], 0, scales) && strata::gpu::memset(v_scale_[i], 0, scales)));
     }
+    if (q4_ring_ != nullptr)   // XeMaya, Qwen 4: the PLE conv reads zeros before the first token
+        ok = ok && strata::gpu::memset(q4_ring_, 0, (size_t) (q4_ring_rows_ * q4_hc_ * s.n_embd) * 4);
+    for (size_t i = 0; i < q4_iraw_.size(); ++i)
+        if (q4_iraw_[i] != nullptr)
+            ok = ok && strata::gpu::memset(q4_iraw_[i], 0, (size_t) (q4_iring_rows_ * s.idx_key_length) * 4) &&
+                 strata::gpu::memset(q4_ipool_[i], 0, (size_t) (q4_max_blocks_ * s.idx_key_length) * 4);
     cur_ = -1;
     drafts_.clear();
     if (!ok) err = "plain model: resetting the state failed";
@@ -2524,18 +2558,31 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         k::native_mmvq(w.type, w.data, xq_, y, w.n_in, w.n_out, ncols, cs);
     };
     // the norm writes the q8_1 rows the projections read as well (one launch; after nextsycl's Qwen3.5 norm)
-    k::native_qsa_rms_norm_weighted_q8_1(x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
+    if (q4_) {   // XeMaya, Qwen 4: the PLE module, then the mixer's row from the streams (hn_ and its q8_1)
+        if (b.ple) q4_ple(b, T, cs);
+        q4_mix(b.hc_attn, q4_inj_a_, T, cs);
+        q4_trace(ml, 0, hn_, N, T, cs);
+    } else {
+        k::native_qsa_rms_norm_weighted_q8_1(x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
+    }
     if (b.recurrent) {
         float* state = gdn_state_[(size_t) b.gdn];
         float* hist = gdn_conv_[(size_t) b.gdn];
-        proj(b.qkv, hn_, qkv_, T, false);
-        proj(b.z, hn_, z_, T, false);
+        if (q4_) {   // XeMaya, Qwen 4: the fused products, then their parts (qkv | z, beta | alpha)
+            proj(b.qkvz, hn_, q4_qz_, T, false);
+            k::q4_split_rows(q4_qz_, qkv_, C, z_, ZV, T, cs);
+            proj(b.ba, hn_, q4_qz_, T, false);
+            k::q4_split_rows(q4_qz_, beta_, HV, alpha_, HV, T, cs);
+        } else {
+            proj(b.qkv, hn_, qkv_, T, false);
+            proj(b.z, hn_, z_, T, false);
+        }
         // alpha and beta, one shape and type: one launch where the pair kernel takes the type (nextsycl's
         // Qwen3.5 decode fuses the two products)
-        if (b.alpha.type == kBF16 || b.alpha.type == kF32 || b.alpha.type != b.beta.type ||
+        if (!q4_ && (b.alpha.type == kBF16 || b.alpha.type == kF32 || b.alpha.type != b.beta.type ||
             b.alpha.n_in != b.beta.n_in || b.alpha.n_out != b.beta.n_out ||
             !k::native_mmvq_pair(b.alpha.type, b.alpha.data, b.beta.data, xq_, alpha_, beta_, b.alpha.n_in,
-                                 b.alpha.n_out, T, cs)) {
+                                 b.alpha.n_out, T, cs))) {
             proj(b.alpha, hn_, alpha_, T, false);
             proj(b.beta, hn_, beta_, T, false);
         }
@@ -2577,6 +2624,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 k::kv_append_step(k_pool_[(size_t) a], v_pool_[(size_t) a], page_table_, st, kc, vc, qs, cs);
         }
         if (mm_) mm_attention(b, a, T, qcur_, attn_, cs);   // XeMaya: MiniMax-M3's sparse attention
+        else if (q4_sel_) q4_attention(b, a, T, cs);         // XeMaya: Qwen 4's QSA past top_k cells
         else k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T, cs);
         if (has_gate_) {
             k::native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
@@ -2585,7 +2633,13 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             proj(b.o, attn_, mix_, T, true);
         }
     }
-    k::add_inplace(x_, mix_, (int64_t) T * N, cs);
+    if (q4_) {   // XeMaya, Qwen 4: into every stream
+        q4_trace(ml, 1, mix_, N, T, cs);
+        k::q4_hc_combine(xw_, mix_, q4_inj_a_, N, q4_hc_, T, cs);
+        q4_trace(ml, 2, xw_, q4_hc_ * N, T, cs);
+    } else {
+        k::add_inplace(x_, mix_, (int64_t) T * N, cs);
+    }
 
     if (mm_) {   // XeMaya, MiniMax-M3: swiglu-oai in the dense FFN and the shared expert, the sigmoid router
         k::native_qsa_rms_norm_weighted_q8_1(x_, b.post_norm, hn_, xq_, (int) N, T, eps, cs);
@@ -2635,7 +2689,11 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
 
     // the MoE: route, publish, the shared expert while the host serves, then the experts and the combine
     const bool sh_q8 = has_shared_ && b.sh_gate.type != kBF16 && b.sh_down.type != kBF16;
-    if (sh_q8) k::native_qsa_rms_norm_weighted_q8_1(x_, b.post_norm, hn_, xq_, (int) N, T, eps, cs);
+    if (q4_) {   // XeMaya, Qwen 4: the FFN's mixer
+        q4_mix(b.hc_ffn, q4_inj_f_, T, cs);
+        q4_trace(ml, 3, hn_, N, T, cs);
+    }
+    else if (sh_q8) k::native_qsa_rms_norm_weighted_q8_1(x_, b.post_norm, hn_, xq_, (int) N, T, eps, cs);
     else k::native_qsa_rms_norm_weighted(x_, b.post_norm, hn_, (int) N, T, eps, cs);
     k::f32_gemv_fp32_mmvf_multi(hn_, N, b.router, rlog_, E, N, E, T, cs);
     k::router_top10(rlog_, T, (int) E, (int) K, ids_, w_, cs);
@@ -2659,7 +2717,13 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     if (!moe_experts(ml, ring, T, segs, cs, err)) return false;
     k::native_moe_combine_multi(win_.parts(), w_, has_shared_ ? shared_ : nullptr, moe_out_, N, K, T, cs,
                                 has_shared_ ? sh_g_ : nullptr);
-    k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
+    if (q4_) {   // XeMaya, Qwen 4
+        q4_trace(ml, 4, moe_out_, N, T, cs);
+        k::q4_hc_combine(xw_, moe_out_, q4_inj_f_, N, q4_hc_, T, cs);
+        q4_trace(ml, 5, xw_, q4_hc_ * N, T, cs);
+    } else {
+        k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
+    }
     return true;
 }
 
@@ -2670,17 +2734,25 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err) 
     const int64_t N = s.n_embd, NH = s.n_head;
     const float eps = (float) s.rms_eps;
     const int64_t NKV = attn_shapes(s, nkv_).n_head_kv;
-    k::copy_from_mapped(x_, first() ? m_emb_ : m_in_, (int64_t) T * N, cs);   // the embeddings, or the rows handed on
+    if (q4_ && first()) {   // XeMaya, Qwen 4: the streams start as copies of the embedding
+        k::copy_from_mapped(x_, m_emb_, (int64_t) T * N, cs);
+        k::q4_hc_init(x_, xw_, N, q4_hc_, T, cs);
+    } else if (q4_) {
+        k::copy_from_mapped(xw_, m_in_, (int64_t) T * hand_w_, cs);
+    } else {
+        k::copy_from_mapped(x_, first() ? m_emb_ : m_in_, (int64_t) T * N, cs);   // the embeddings, or the rows handed on
+    }
     k::copy_i32_from_mapped(step_, m_step_, (int64_t) T * k::kStepCount, cs);
-    k::copy_i32_from_mapped(pos_, m_pos_, (int64_t) opt_.max_t * (NH + NKV + 1), cs);
+    k::copy_i32_from_mapped(pos_, m_pos_, (int64_t) opt_.max_t * (NH + NKV + 1 + q4_pos_extra_), cs);
     uint32_t ring = 0;
     for (int64_t l = lb_; l < le_; ++l)
         if (!record_block(blocks_[(size_t) l], s.moe_index(l), T, ring, segs_[(size_t) T], cs, err)) return false;
     if (!last()) {   // the rows to the next stage
-        k::copy_from_mapped(m_hand_, x_, (int64_t) T * N, cs);
+        k::copy_from_mapped(m_hand_, q4_ ? xw_ : x_, (int64_t) T * hand_w_, cs);
         return true;
     }
-    k::native_qsa_rms_norm_weighted(x_, out_norm_, hn_, (int) N, T, eps, cs);
+    if (q4_) q4_head(T, cs);   // XeMaya, Qwen 4: the output mixer is its final norm
+    else k::native_qsa_rms_norm_weighted(x_, out_norm_, hn_, (int) N, T, eps, cs);
     head_logits(hn_, T, cs);   // the tokens are picked after the graph (forward), with the run's sampler
     return true;
 }
@@ -2696,6 +2768,7 @@ void PlainModel::head_logits(const float* x, int T, strata::gpu::Stream cs) {
 }
 
 bool PlainModel::record_mtp(int T, strata::gpu::Stream cs, std::string& err) {
+    if (q4_) return q4_record_mtp(T, cs, err);   // XeMaya: Qwen 4 (plain_qwen4.cpp)
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, NH = s.n_head;
     const float eps = (float) s.rms_eps;
@@ -2839,6 +2912,7 @@ bool PlainModel::stage(const int32_t* tokens, int T, int64_t pos, std::string& e
         int32_t* pk = h_pos_ + (size_t) opt_.max_t * NH;
         for (int64_t h = 0; h < qs.n_head_kv; ++h) pk[(size_t) (t * qs.n_head_kv + h)] = (int32_t) (pos + t);
     }
+    if (q4_ && !q4_rows(tokens, T, pos, err)) return false;   // XeMaya, Qwen 4: the tokens, the PLE's rows
     return true;
 }
 
@@ -2879,7 +2953,9 @@ bool PlainModel::forward(const int32_t* tokens, int T, int64_t pos, int32_t* out
         err = "plain model: this engine holds a segment of the model: its windows come over the link";
         return false;
     }
-    return forward_from(tokens, T, pos, nullptr, out, logits, err, defer);
+    const bool ok = forward_from(tokens, T, pos, nullptr, out, logits, err, defer);
+    if (ok && h_q4tr_ != nullptr) q4_trace_dump(T, pos);   // XeMaya: XEMAYA_Q4_TRACE
+    return ok;
 }
 
 bool PlainModel::segment_forward(const int32_t* tokens, int T, int64_t pos, const float* rows, int32_t* out,
@@ -3076,7 +3152,10 @@ void PlainModel::pcie_probe_after(double ms, int T) {
 }
 
 bool PlainModel::mtp_run(int T, const int32_t* tokens, int64_t pos, int32_t* draft, std::string& err) {
-    if (!record(T, true, err) || !stage(tokens, T, pos, err)) return false;   // the swaps: settle_window
+    q4_in_mtp_ = q4_;   // XeMaya, Qwen 4: the MTP layer's rows keep the trunk's tokens by position
+    const bool staged = record(T, true, err) && stage(tokens, T, pos, err);   // the swaps: settle_window
+    q4_in_mtp_ = false;
+    if (!staged) return false;
     const int64_t ml = n_moe_ - 1;
     if (!(eager_ == 1 ? run_window(T, true, err)
                       : launch_serve(mexec_[(size_t) T], msegs_[(size_t) T], 1, &ml, T, err)))
@@ -3131,8 +3210,10 @@ bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err) {
     cur_pos_ = pos;
     if (!has_mtp_ || n_snap_ < 1) return true;
     // the trunk's row before `first`: prompt() leaves it in mtp_h_, a window in hn_
-    if (!mtp_h_set_ &&
-        !strata::gpu::copy(mtp_h_, hn_ + (size_t) (last_T_ - 1) * (size_t) spec_.n_embd, (size_t) spec_.n_embd * 4)) {
+    // (XeMaya, Qwen 4: the trunk's streams before the output mixer, xw_, hand_w_ floats a row)
+    const float* trunk = q4_ ? xw_ : hn_;
+    const size_t hw = q4_ ? (size_t) hand_w_ : (size_t) spec_.n_embd;   // (GLM hands on 4 streams, its MTP reads hn_)
+    if (!mtp_h_set_ && !strata::gpu::copy(mtp_h_, trunk + (size_t) (last_T_ - 1) * hw, hw * 4)) {
         err = "plain model: the MTP layer's input";
         return false;
     }
@@ -3205,7 +3286,8 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
             policy_.observe(false, T, n, 0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     };
     if (cur_pos_ >= opt_.max_cells) { observe(); return true; }
-    if (!strata::gpu::copy_async(mtp_h_, hn_, (size_t) (n + 1) * (size_t) spec_.n_embd * 4, cs_)) {
+    if (!strata::gpu::copy_async(mtp_h_, q4_ ? xw_ : hn_,
+                                 (size_t) (n + 1) * (q4_ ? (size_t) hand_w_ : (size_t) spec_.n_embd) * 4, cs_)) {
         err = std::string("plain model: the MTP layer's input: ") + strata::gpu::last_error();
         return false;
     }

@@ -112,6 +112,9 @@ struct ModelSpec {
     std::vector<uint64_t> engram_offsets, engram_vocab;   ///< modules x n_heads: each head's first row and row count
     int64_t engram_pad_id = 0;
     std::vector<int32_t> engram_token_map;        ///< token id -> Engram token id
+    // XeMaya, Qwen 4 (qwen4exp.ple.*, the Engram fields above hold its hash): the token that cuts the n-gram window,
+    // the stand-in token of a picture's cells, the PLE conv's width
+    int64_t ple_eos = -1, ple_image = -1, ple_conv_kernel = 0;
 
     /// The Engram module of trunk layer `l`, -1 when it has none.
     int64_t engram_index(int64_t l) const {
@@ -303,6 +306,52 @@ inline bool read_deepseek41(const GgufFile& g, ModelSpec& s, std::string& err) {
     return true;
 }
 
+/// XeMaya: qwen4exp's QSA compress ratios and its PLE n-gram module (llama.cpp's qwen4exp.cpp load_arch_hparams at
+/// 74e7f4465): the hash's constants in the Engram fields, one module per ple.layers entry.
+inline bool read_qwen4exp(const GgufFile& g, ModelSpec& s, std::string& err) {
+    using namespace detail;
+    const std::string& A = s.arch_name;
+    std::vector<uint64_t> ratios;
+    if (spec_uarr(g, A, "attention.compress_ratios", ratios)) {
+        s.compress_ratios.assign(ratios.begin(), ratios.end());
+        for (uint64_t r : ratios)
+            if (r > 0 && s.idx_kpool == 0) s.idx_kpool = (int64_t) r;
+    }
+    std::vector<uint64_t> layers;
+    if (!spec_uarr(g, A, "ple.layers", layers) || layers.empty()) return true;
+    s.engram_ngram = spec_int(g, A, "ple.ngram_size");
+    s.engram_heads_per_ngram = spec_int(g, A, "ple.heads_per_ngram");
+    s.engram_head_dim = spec_int(g, A, "embedding_length_per_layer_input");
+    s.ple_eos = spec_int(g, A, "ple.eos_token_id", -1);
+    s.ple_image = spec_int(g, A, "ple.image_token_id", -1);
+    s.ple_conv_kernel = spec_int(g, A, "ple.conv_kernel");
+    spec_uarr(g, A, "ple.layer_multipliers", s.engram_multipliers);
+    spec_uarr(g, A, "ple.head_offsets", s.engram_offsets);
+    spec_uarr(g, A, "ple.head_vocab_sizes", s.engram_vocab);
+    const size_t ne = layers.size();
+    s.engram_n_heads = s.engram_ngram >= 2 ? (s.engram_ngram - 1) * s.engram_heads_per_ngram : 0;
+    const size_t nc = (size_t) s.engram_n_heads;
+    if (nc == 0 || s.engram_head_dim <= 0 || s.engram_multipliers.size() != ne * (size_t) s.engram_ngram ||
+        s.engram_vocab.size() != ne * nc || s.engram_offsets.size() != ne * nc || s.ple_eos < 0 ||
+        s.ple_conv_kernel < 1) {
+        err = A + ": the PLE metadata is inconsistent";
+        return false;
+    }
+    for (size_t e = 0; e < ne; ++e) {
+        if ((int64_t) layers[e] >= s.n_layer || (e > 0 && layers[e] <= layers[e - 1])) {
+            err = A + ": PLE layer " + std::to_string(layers[e]) + " is out of range or out of order";
+            return false;
+        }
+        s.engram_layers.push_back((int64_t) layers[e]);
+    }
+    for (size_t c = 0; c < ne * nc; ++c)
+        if (s.engram_vocab[c] < 2 || s.engram_offsets[c] + s.engram_vocab[c] > (uint64_t) INT32_MAX) {
+            err = A + ": PLE head " + std::to_string(c) + ": bucket range out of range";
+            return false;
+        }
+    return true;
+}
+
 /// Reads the shape of the model `g` holds (its first shard, which carries the metadata).  Returns false with a
 /// reason naming the key or value at fault.
 inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
@@ -465,6 +514,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     s.idx_kpool_select_tail = spec_int(g, A, "attention.indexer.kpool_select_tail", 1) != 0;
 
     if (s.arch == ModelArch::DeepSeek41 && !read_deepseek41(g, s, err)) return false;
+    if (s.arch == ModelArch::Qwen4Exp && !read_qwen4exp(g, s, err)) return false;   // XeMaya
 
     if (s.arch == ModelArch::MiniMaxM3) {
         // minimax-m3.cpp (llama.cpp master 8642541b2, load_arch_hparams and its graph's asserts): sigmoid routing with

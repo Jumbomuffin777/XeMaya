@@ -440,7 +440,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/s_gemv.cpp src/kernels/xe/s2_gemv.cpp
                                     src/kernels/xe/shared_expert.cpp src/kernels/xe/sampler.cpp
                                     src/kernels/xe/native_gdn.cpp src/kernels/xe/native_moe.cpp
-                                    src/kernels/xe/fused_gdn.cpp src/kernels/xe/native_gdn_preprocess.cpp
+                                    src/kernels/xe/fused_gdn.cpp src/kernels/xe/native_gdn_preprocess.cpp src/kernels/xe/qwen4.cpp
                                     src/kernels/xe/native_ple_postops.cpp src/kernels/xe/native_qsa.cpp
                                     src/kernels/xe/native_qsa_score.cpp src/kernels/xe/native_qsa_indexer.cpp
                                     src/kernels/xe/native_flash_attn.cpp src/kernels/xe/qsa_select.cpp
@@ -462,7 +462,7 @@ if(STRATA_ENABLE_XE)
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
                                    src/core/remote_experts.cpp src/core/expert_cache.cpp src/core/native_head.cpp
                                    src/core/native_dense.cpp src/core/verify.cpp src/core/moe_window.cpp
-                                   src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/plain_ds41.cpp src/core/pcie_split.cpp
+                                   src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/plain_ds41.cpp src/core/plain_qwen4.cpp src/core/pcie_split.cpp
                                    src/core/plain_segment.cpp
                                    src/core/mtp.cpp src/core/conversation_snapshot.cpp src/core/conversation_state.cpp
                                    src/core/conversation_memory.cpp src/core/conversation_disk.cpp
