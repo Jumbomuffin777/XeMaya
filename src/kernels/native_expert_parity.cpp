@@ -519,13 +519,18 @@ static int check_synthetic(const std::string& arg, void* s, bool had = false) {
     std::normal_distribution<float> nd(0.f, 0.05f);
     std::vector<float> w((size_t) FF * H);
     std::vector<uint8_t> blob(f.bytes);
+    // The 1- and 2-bit i-quants (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS) are quantized against an importance matrix only (ggml
+    // asserts one): a uniform one here, each column weighted alike
+    const std::vector<float> ones_h((size_t) H, 1.0f), ones_ff((size_t) FF, 1.0f);
+    const float* imat_gu = ggml_quantize_requires_imatrix((ggml_type) gu) ? ones_h.data() : nullptr;
+    const float* imat_d = ggml_quantize_requires_imatrix((ggml_type) dt) ? ones_ff.data() : nullptr;
     for (int part = 0; part < 2; ++part) {   // gate, up
         for (auto& v : w) v = nd(rng);
-        ggml_quantize_chunk((ggml_type) gu, w.data(), blob.data() + (size_t) part * f.up_off, 0, FF, H, nullptr);
+        ggml_quantize_chunk((ggml_type) gu, w.data(), blob.data() + (size_t) part * f.up_off, 0, FF, H, imat_gu);
     }
     std::vector<float> wd((size_t) H * FF);
     for (auto& v : wd) v = nd(rng);
-    ggml_quantize_chunk((ggml_type) dt, wd.data(), blob.data() + f.down_off, 0, H, FF, nullptr);
+    ggml_quantize_chunk((ggml_type) dt, wd.data(), blob.data() + f.down_off, 0, H, FF, imat_d);
     int failures = check_blob(had ? "hadamard" : "synthetic", 0, blob, f, s);
     // the GPU dequantizers against ggml's to_float, every bit
     namespace par = strata::parity;

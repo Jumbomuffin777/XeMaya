@@ -1259,12 +1259,18 @@ bool PlainModel::open_experts(std::string& err) {
         if (!expert_layout_from_gguf(opt_.gguf, blocks, E, s.n_embd, s.n_ff_exp, err)) return false;
     }
     const auto& lay = k::cpu::expert_layout();
-    for (int64_t l : moe_local_)
-        if (!k::native_expert_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, s.n_embd, s.n_ff_exp,
-                                        lay.fmt[(size_t) l].up_type)) {
-            err = "plain model: the GPU has no expert kernel for MoE layer " + std::to_string(l) + "'s types";
+    for (int64_t l : moe_local_) {
+        const auto& f = lay.fmt[(size_t) l];
+        if (!k::native_expert_supported(f.gu_type, f.d_type, s.n_embd, s.n_ff_exp, f.up_type)) {
+            // the types by name (#3: "MoE layer 0's types" sent the reader to gguf-py to find out which)
+            const int up = f.up_type >= 0 ? f.up_type : f.gu_type;
+            err = "plain model: the GPU has no expert kernel for MoE layer " + std::to_string(l) + "'s types (gate " +
+                  ggml_type_name((uint32_t) f.gu_type) + ", up " + ggml_type_name((uint32_t) up) + ", down " +
+                  ggml_type_name((uint32_t) f.d_type) + ", " + std::to_string(s.n_embd) + " x " +
+                  std::to_string(s.n_ff_exp) + ")";
             return false;
         }
+    }
     // the RAM tier: every expert loaded into pinned RAM when the host has the room (the GPU reads them over PCIe and
     // the pool from RAM), else the GGUF read in place through the page cache.  The room is the resident copy's (#11,
     // resident_pin_fits): the pinned experts and 8 GiB beside them

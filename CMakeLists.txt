@@ -1384,9 +1384,12 @@ if(STRATA_NATIVE_EXPERTS)
     # q6_K/q8_0: Unsloth's UD-Q6_K_XL experts (upstream 87659162)
     # at Ornith-1.5's shape (2048/512): its official files' experts (Q6_K, Q4_K and Q5_K down, Q8_0, BF16) and its
     # GSQ-RCO files' (Q2_K and Q3_K both ways); at llm-jp-4.1's (2560/960): Q4_K with its Q8_0 and Q5_0 down
+    # XeMaya: at DeepSeek-V4.1-Flash's expert shape (5120/2304), the GSQ-RCO IQ1_M file's IQ1_S experts (#3; gate, up
+    # and down) and its IQ1_M and IQ2_XXS down rows
     foreach(pair q4_K/q5_1 q4_K/q8_0 q5_K/q8_0 q8_0/q8_0 q4_K/q5_0 iq3_xxs/iq4_nl q5_0/q8_0 q4_0/q4_0 q4_0/q4_1
                  q6_K/q8_0 q6_K/q6_K@2048x512 q4_K/q4_K@2048x512 q5_K/q5_K@2048x512 q8_0/q8_0@2048x512
-                 bf16/bf16@2048x512 q2_K/q3_K@2048x512 q3_K/q2_K@2048x512 q4_K/q8_0@2560x960 q4_K/q5_0@2560x960)
+                 bf16/bf16@2048x512 q2_K/q3_K@2048x512 q3_K/q2_K@2048x512 q4_K/q8_0@2560x960 q4_K/q5_0@2560x960
+                 iq1_s/iq1_s@5120x2304 iq1_m/iq1_m@5120x2304 iq1_s/iq2_xxs@5120x2304)
       string(REPLACE "/" "_" pair_name "${pair}")
       string(REPLACE "@" "_" pair_name "${pair_name}")
       add_test(NAME native_expert_parity_${pair_name} COMMAND native_expert_parity --synthetic ${pair})
