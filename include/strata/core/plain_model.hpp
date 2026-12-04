@@ -40,6 +40,7 @@
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/platform/engram_table.hpp"
 #include "strata/spec/draft_policy.hpp"
 
 #include <algorithm>
@@ -68,6 +69,9 @@ struct PlainOptions {
     /// --kv int8: the attention layers' K and V as int8 codes with an FP16 scale per 64 values (kv_q8.hpp), half the
     /// FP16 cache's bytes; the answers differ slightly.  Not GLM-5.3-Flash's DSA caches.
     bool kv_int8 = false;
+    /// XeMaya --engram auto|ram|lock|mmap: how the Engram table's pages are kept in host memory
+    /// (strata/platform/engram_table.hpp); auto: ram when MemAvailable holds the table and 16 GiB beside it.
+    strata::platform::EngramPlacement engram = strata::platform::EngramPlacement::Auto;
     /// --kv-ram on|off (GLM-5.3-Flash): the DSA layers' MLA latent cells in host memory instead of VRAM, which goes to
     /// the expert tier: a window copies the cells each token selected into VRAM once (glm5_latent_gather), a prompt
     /// chunk the layer's cells up to it (Project Maya #86's idea, written anew: there the cells live in VRAM slots).
@@ -782,6 +786,7 @@ private:
     const uint8_t* d_eng_tab_ = nullptr;              ///< per_layer_token_embd in the mapping
     size_t d_eng_row_ = 0;
     uint64_t d_eng_rows_n_ = 0;
+    std::unique_ptr<strata::platform::EngramTable> d_eng_place_;   ///< XeMaya: its placement (the root stage's)
     // the window's buffers (device)
     float *d_pre_[3] = {nullptr, nullptr, nullptr};
     float *d_qa_ = nullptr, *d_qr_ = nullptr, *d_q_ = nullptr, *d_kvr_ = nullptr, *d_kv_ = nullptr, *d_cv_ = nullptr,

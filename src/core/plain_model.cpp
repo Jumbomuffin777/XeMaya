@@ -98,6 +98,7 @@ k::QsaShapes attn_shapes(const ModelSpec& s, int64_t n_head_kv) {
 PlainModel::PlainModel() = default;
 
 PlainModel::~PlainModel() {
+    d_eng_place_.reset();   // the Engram table's background read stops before its mapping goes
     next_.clear();   // the later stages read the root's experts and pool
     const OnDevice on(dev_);
     if (route_dump_ != nullptr && root_ == this) std::fclose(route_dump_);
@@ -350,10 +351,17 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
     // On Level Zero (xe) the device's allocations need free RAM beside them, and the file cache does not count as free
     // there: the model's files left in the cache by a program that read them just before refused the VRAM tier's
     // allocation (B70, 2026-10-19).  So the model's own files leave the cache first; they are read from the drive.
+    // XeMaya: not the Engram table's shard - the CPU reads it from RAM (it never goes to VRAM), and another engine
+    // sharing the same table file (--ple) would lose the pages it has in the cache
     try {
-        if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
-            for (const std::string& path : gguf_split_paths(opt_.gguf)) strata::platform::drop_file_cache(path);
         model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.gguf));
+        if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero) {
+            size_t table = SIZE_MAX;
+            (void) model_->find("per_layer_token_embd.weight", &table);
+            for (size_t i = 0; i < model_->size(); ++i)
+                if (i != table || model_->find("per_layer_token_embd.weight") == nullptr)
+                    strata::platform::drop_file_cache(model_->shard(i).path());
+        }
     } catch (const std::exception& e) {
         err = std::string("plain model: ") + e.what();
         return false;

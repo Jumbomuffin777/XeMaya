@@ -864,6 +864,11 @@ static void plain_usage(const std::string& arch) {
                  "  --spec N             speculative decoding with the model's MTP layer: windows of up to N tokens,\n"
                  "                       the last one and N - 1 drafts (default 3; 0: off; greedy only)\n"
                  "  --kv-ram on|off      GLM-5.3-Flash: the DSA layers' latent cells in RAM, their VRAM to the experts (on)\n"
+                 "  --engram auto|ram|lock|mmap  the Engram table (DeepSeek-V4.1) in host memory: read into RAM in the\n"
+                 "                       background (ram), and locked (lock), or paged from the drive as rows are read\n"
+                 "                       (mmap); auto: ram when the RAM holds it and 16 GiB beside it.  Never VRAM\n"
+                 "  --ple FILE, --shard FILE[,FILE]  a split model's shard from another file (an Engram table published\n"
+                 "                       on its own): each fills the slot its split.no names\n"
                  "  --spec-window all|auto|min-p  how many drafts a window checks: all (default); auto while each is\n"
                  "                       expected to raise the tokens per ms at the measured window costs; or while\n"
                  "                       each is at least --spec-min-p P likely under the MTP layer\n"
@@ -1066,6 +1071,12 @@ int plain_main(int argc, char** argv) {
                 return 2;
             }
             opt.kv_ram = v == "on";
+        }
+        else if (a == "--engram") {   // XeMaya: the Engram table's placement in host memory
+            if (!strata::platform::parse_engram_placement(next("--engram"), opt.engram)) {
+                std::fprintf(stderr, "strata (%s): --engram takes auto, ram, lock or mmap\n", arch.c_str());
+                return 2;
+            }
         }
         else if (a == "--kv") {   // fp16 or int8; Qwen3.8-Flash-Next's q4 and k8v4 have no kernels here
             const std::string v = next("--kv");

@@ -225,7 +225,7 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- host-only platform and n-gram reader ----------------------------------
 # These never touched the GPU runtime; they sat inside the CUDA build only because their consumers did.
 add_library(strata_platform STATIC src/platform/memory.cpp src/platform/direct_file.cpp src/platform/net.cpp
-            src/platform/unbuffered_read.cpp)
+            src/platform/unbuffered_read.cpp src/platform/engram_table.cpp)
 target_include_directories(strata_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 find_package(Threads REQUIRED)
 target_link_libraries(strata_platform PUBLIC strata_warnings Threads::Threads)
@@ -268,6 +268,11 @@ endif()
 add_executable(platform_memory_test src/platform/memory_test.cpp)
 target_link_libraries(platform_memory_test PRIVATE strata_platform)
 add_test(NAME platform_memory_test COMMAND platform_memory_test)
+# XeMaya: the Engram table's placement in host memory (mmap / ram / lock / auto) on a scratch file's mapping
+add_executable(engram_table_test tests/core/engram_table_test.cpp)
+target_link_libraries(engram_table_test PRIVATE strata_platform Threads::Threads)
+add_test(NAME engram_table_test COMMAND engram_table_test)
+set_tests_properties(engram_table_test PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(platform_memory_test PROPERTIES SKIP_RETURN_CODE 77)   # ulimit -l below the region
 
 # Plan v0.3 P2: the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.

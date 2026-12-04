@@ -27,6 +27,7 @@
 #include "plain_ds41_rope.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/conversation_memory.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -250,6 +251,20 @@ bool PlainModel::load_ds41(std::string& err) {
         if (d_eng_row_ == 0) { err = "plain model: the Engram table's type has no host dequantizer"; return false; }
         d_eng_tab_ = m.shard(at).tensor_data(*t);
         d_eng_rows_n_ = t->shape[1];
+        if (root_ == this && d_eng_place_ == nullptr) {   // XeMaya: --engram, once for the process's mapping
+            const uint64_t bytes = d_eng_rows_n_ * (uint64_t) d_eng_row_;
+            const auto mem = sample_host_memory();
+            d_eng_place_ = std::make_unique<strata::platform::EngramTable>();
+            std::string note;
+            const auto placed = d_eng_place_->place(d_eng_tab_, bytes, opt_.engram,
+                                                    mem ? mem->available : UINT64_MAX, note);
+            const uint64_t res = d_eng_place_->resident();
+            if (!note.empty()) note = " (" + note + ")";
+            std::fprintf(stderr, "plain model: Engram table %s, %.2f GiB (shard %zu, %s): %s%s; %s resident now\n",
+                         t->type_name(), (double) bytes / 1073741824.0, at + 1, m.shard(at).path().c_str(),
+                         strata::platform::engram_placement_name(placed), note.c_str(),
+                         res == UINT64_MAX ? "unknown" : (std::to_string(res >> 20) + " MiB").c_str());
+        }
     }
 
     // the per-sequence state
