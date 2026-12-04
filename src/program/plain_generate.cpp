@@ -1081,10 +1081,12 @@ int plain_main(int argc, char** argv) {
                     std::fprintf(stderr, "strata (%s): %s is Qwen3.8-Flash-Next's (qwen4exp) only: this model has no "
                                          "such part\n", arch.c_str(), a.c_str());
                     break;
-                case OptionScope::not_yet:
-                    std::fprintf(stderr, "strata (%s): %s is not available for this model yet (--help lists what is)\n",
-                                 arch.c_str(), a.c_str());
+                case OptionScope::not_yet: {
+                    const std::string same = option_equivalent(a);
+                    std::fprintf(stderr, "strata (%s): %s is not available for this model yet%s%s (--help lists what "
+                                 "is)\n", arch.c_str(), a.c_str(), same.empty() ? "" : ": ", same.c_str());
                     break;
+                }
                 case OptionScope::unknown:
                     std::fprintf(stderr, "strata (%s): unknown option %s\n", arch.c_str(), a.c_str());
                     break;
@@ -1118,6 +1120,18 @@ int plain_main(int argc, char** argv) {
         opt.vision = false;
     }
     auto at_eos = [&](int32_t t) { return stop_eos && std::find(eos.begin(), eos.end(), t) != eos.end(); };
+    // An explicit --spec N (N >= 2) on a model with no MTP layer here is refused like the options it has no part for,
+    // not accepted and left inert (#5: DeepSeek-V4.1 answered every request with draft_n 0).  The default (3) is
+    // not a request for drafts: a model without the layer just decodes a token at a time.
+    int64_t spec_asked = 0;
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::string(argv[i]) == "--spec") spec_asked = std::strtoll(argv[i + 1], nullptr, 10);
+    if (spec_asked >= 2 && (arch == "deepseek41" || arch == "minimax-m3")) {
+        std::fprintf(stderr, "strata (%s): --spec %lld is not available for this model yet: the engine runs no MTP "
+                             "layer for it, so there is nothing to draft with (start it with --spec 0)\n",
+                     arch.c_str(), (long long) spec_asked);
+        return 2;
+    }
 
     strata::core::PlainModel model;
     model.set_sampler(sp);
@@ -1131,6 +1145,11 @@ int plain_main(int argc, char** argv) {
     if (!model.load(opt, err) || !model.prompt_warm(err)) {
         std::fprintf(stderr, "strata (%s): %s\n", arch.c_str(), err.c_str());
         return 1;
+    }
+    if (spec_asked >= 2 && segment_serve.empty() && model.drafts() == 0) {   // no MTP layer in the file, any family
+        std::fprintf(stderr, "strata (%s): --spec %lld: this file has no MTP layer the engine can run, so there is "
+                             "nothing to draft with (start it with --spec 0)\n", arch.c_str(), (long long) spec_asked);
+        return 2;
     }
     opt.prompt_chunk = model.prompt_chunk();   // the model may take the prompt in windows (short of pinned memory)
     if (opt.prompt_chunk > 0 && model.spec().n_expert == 0) {   // a dense model (qwen35)

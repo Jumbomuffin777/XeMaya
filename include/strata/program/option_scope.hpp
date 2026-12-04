@@ -22,4 +22,8 @@ enum class OptionScope {
 /// not asked about.
 OptionScope option_scope(const std::string& name);
 
+/// XeMaya (#5): for a not_yet option the other models' path has an equivalent of, the sentence that names it (else
+/// ""): --prompt-cache's conversations are kept there by the conversation cache and the prompt-end checkpoint.
+std::string option_equivalent(const std::string& name);
+
 }  // namespace strata::program

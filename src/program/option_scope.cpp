@@ -50,6 +50,16 @@ bool listed(const char* const* first, const char* const* last, const std::string
 
 }  // namespace
 
+std::string option_equivalent(const std::string& name) {
+    if (name.rfind("--prompt-cache", 0) == 0)
+        return "this model's --serve keeps conversations between requests with its conversation cache "
+               "(--conversation-cache-mib, --conversation-cache-slots; sized from the free RAM by default) and resumes "
+               "a conversation from the end of its last prompt (the prompt-end checkpoint)";
+    if (name == "--batch" || name == "--slots")
+        return "this model's --serve runs one request at a time; the others wait their turn";
+    return {};
+}
+
 OptionScope option_scope(const std::string& name) {
     if (listed(std::begin(kQwen38Only), std::end(kQwen38Only), name)) return OptionScope::qwen38_only;
     if (listed(std::begin(kNotYet), std::end(kNotYet), name)) return OptionScope::not_yet;
