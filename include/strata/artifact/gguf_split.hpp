@@ -18,6 +18,27 @@
 
 namespace strata {
 
+// XeMaya: --ple / --shard (llama.cpp #31185: `--ple FILE` is an alias of `--shard FILE[,FILE...]`): files that fill a
+// split model's slots from elsewhere, each the slot its own split.no names (the option parser reads it).  The Engram
+// (per-layer n-gram) table of Qwen 4 and DeepSeek-V4.1 is a shard of its own, published at several precisions and
+// shared by every quant of a model: the quant's own table file may then be absent, and is not read when present.
+// GgufModel still checks every shard's split.count / split.no / split.tensors.count against the first, so a table of
+// another model or slot is refused there.
+struct ShardOverride {
+    int no = 0;      // 1-based slot
+    int count = 0;   // the split.count it declares
+    std::string path;
+};
+inline std::vector<ShardOverride>& shard_overrides() {
+    static std::vector<ShardOverride> v;
+    return v;
+}
+inline const ShardOverride* shard_override(int no, int count) {
+    for (const ShardOverride& o : shard_overrides())
+        if (o.no == no && o.count == count) return &o;
+    return nullptr;
+}
+
 // Split models: `<name>-00001-of-0000N.gguf` ... `<name>-0000N-of-0000N.gguf`, as llama.cpp's gguf-split names
 // them.  Given ANY shard's path, the shards in split order (the metadata shard, 00001, first); a file without that
 // suffix is a model of one shard.  Only the five digits of the shard number are rewritten, so the directory and
@@ -44,6 +65,10 @@ inline std::vector<std::string> gguf_split_paths(const std::string& any) {
         std::snprintf(num, sizeof num, "%05d", i);
         std::string p = any;
         p.replace(at - 5, 5, num);
+        if (const ShardOverride* o = shard_override(i, n)) {   // --ple / --shard: this slot from that file
+            out.push_back(o->path);
+            continue;
+        }
         if (!std::ifstream(p, std::ios::binary))
             throw std::runtime_error("missing model shard " + p + " (shard " + std::to_string(i) + " of " +
                                      std::to_string(n) + "; is the download complete?)");

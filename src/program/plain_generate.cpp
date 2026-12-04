@@ -993,6 +993,7 @@ int plain_main(int argc, char** argv) {
         else if (a == "--adapt-mib-per-token")
             opt.adapt_mib_per_token = (int) std::strtol(next("--adapt-mib-per-token"), nullptr, 10);
         else if (a == "--gpu") (void) next("--gpu");
+        else if (a == "--ple" || a == "--shard") (void) next(a.c_str());   // applied at startup (gguf_split.hpp)
         else if (a == "--no-pcie-split") opt.pcie_split = false;
         else if (a == "--draft-vocab") opt.draft_vocab = next("--draft-vocab");
         else if (a == "--prompt-chunk") {

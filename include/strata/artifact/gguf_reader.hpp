@@ -584,11 +584,20 @@ inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& wa
         {"qwen4exp.attention.head_count", want.head_count},
         {"qwen4exp.attention.head_count_kv", want.head_count_kv},
     };
+    // XeMaya: Qwen 4 (Qwen4-35B-A3B) shares the architecture name with Qwen3.8-Flash-Next but not its geometry
+    // (2048 wide, 40 layers + MTP, 256 experts top-8, fused attention and SSM tensors); its tokenizer is "qwen4"
+    const MetaValue* pre = g.get("tokenizer.ggml.pre");
+    const bool qwen4 = pre != nullptr && pre->s == "qwen4";
     for (const auto& r : reqs) {
         const MetaValue* v = g.get(r.key);
         if (!v) return std::string("missing ") + r.key;
-        if (r.want && v->u != r.want)
-            return std::string(r.key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(r.want);
+        if (r.want && v->u != r.want) {
+            std::string msg = std::string(r.key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(r.want);
+            if (qwen4)
+                msg += ": this is a Qwen 4 model (tokenizer 'qwen4'), which this engine cannot run yet - its qwen4exp "
+                       "path has Qwen3.8-Flash-Next's geometry built in (see xemaya/QWEN4.md)";
+            return msg;
+        }
     }
     return {}; // empty == ok
 }

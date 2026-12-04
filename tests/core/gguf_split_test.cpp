@@ -158,6 +158,62 @@ int main(int argc, char** argv) try {
         check(err.find("missing model shard") != std::string::npos && err.find(shard_name(4, 4)) != std::string::npos,
               "a missing shard is an error that names it");
     }
+    {   // --ple / --shard (XeMaya): shard 4 from a file elsewhere under another name; the quant's own may be absent
+        TempDir d;
+        const auto paths = write_model(d.path, same);
+        const fs::path tables = d.path / "engram";
+        fs::create_directories(tables);
+        const fs::path table = tables / "Model-engram-Q8_0.gguf";
+        fs::rename(paths[3], table);
+        strata::shard_overrides().push_back({4, 4, table.string()});
+        std::vector<std::string> got;
+        std::string err;
+        try { got = strata::gguf_split_paths(paths[0]); } catch (const std::exception& e) { err = e.what(); }
+        check(got.size() == 4 && got[3] == table.string() && got[0] == paths[0],
+              "--ple: slot 4 from the given file, the quant's own absent" + (err.empty() ? "" : ": " + err));
+        err = error_of(got);
+        check(err.empty(), "--ple: the model opens with it" + (err.empty() ? std::string() : ": " + err));
+        strata::shard_overrides().clear();
+        err.clear();
+        try { strata::gguf_split_paths(paths[0]); } catch (const std::exception& e) { err = e.what(); }
+        check(err.find("missing model shard") != std::string::npos, "without --ple the absent shard is still missing");
+    }
+    {   // XeMaya: a Qwen 4 file is refused by the geometry guard with a sentence that names it (not only a key)
+        TempDir d;
+        auto with_geometry = [](bool qwen4) {
+            return [qwen4](int i, std::vector<fixture::Kv>& kv, std::vector<Tensor>&, uint64_t&) {
+                if (i != 0) return;
+                for (const auto& [k, v] : std::vector<std::pair<const char*, uint64_t>>{
+                         {"qwen4exp.block_count", 41}, {"qwen4exp.embedding_length", 2048},
+                         {"qwen4exp.expert_count", 256}, {"qwen4exp.expert_used_count", 8},
+                         {"qwen4exp.attention.head_count", 16}, {"qwen4exp.attention.head_count_kv", 2}})
+                    kv.push_back(fixture::u32(k, v));
+                kv.push_back(fixture::str("tokenizer.ggml.pre", qwen4 ? "qwen4" : "qwen35"));
+            };
+        };
+        std::string q4, other;
+        try { q4 = strata::check_architecture(strata::GgufModel(write_model(d.path, with_geometry(true))).meta()); }
+        catch (const std::exception& e) { q4 = e.what(); }
+        TempDir d2;
+        try { other = strata::check_architecture(strata::GgufModel(write_model(d2.path, with_geometry(false))).meta()); }
+        catch (const std::exception& e) { other = e.what(); }
+        check(q4.find("block_count = 41") != std::string::npos && q4.find("Qwen 4 model") != std::string::npos,
+              "a Qwen 4 file: the guard names Qwen 4 (" + q4.substr(0, 40) + "...)");
+        check(!other.empty() && other.find("Qwen 4") == std::string::npos,
+              "another qwen4exp geometry: the key alone, no Qwen 4 sentence");
+    }
+    {   // a table that declares another model's split is refused by GgufModel's split check
+        TempDir d;
+        const auto paths = write_model(d.path, same);
+        TempDir o;
+        const auto other = write_model(o.path, same, 9);
+        strata::shard_overrides().push_back({4, 4, other[3]});
+        std::vector<std::string> got;
+        try { got = strata::gguf_split_paths(paths[0]); } catch (...) { got.clear(); }
+        const std::string err = got.size() == 4 ? error_of(got) : "no paths";
+        check(!err.empty(), "--ple: a table of another split (tensors.count 9, not 7) is refused: " + err);
+        strata::shard_overrides().clear();
+    }
     {
         TempDir d;
         const auto paths = write_model(d.path, [](int i, auto&, auto& ts, uint64_t&) {

@@ -2320,6 +2320,40 @@ int main(int argc, char** argv) {
 #endif
             break;
         }
+    // --ple FILE / --shard FILE[,FILE...] (llama.cpp #31185): each file fills the split model's slot its own split.no
+    // names (gguf_split.hpp), before any shard is opened
+    for (int i = 1; i + 1 < argc; ++i) {
+        const std::string a = argv[i];
+        if (a != "--ple" && a != "--shard") continue;
+        const std::string list = argv[i + 1];
+        for (size_t at = 0; at <= list.size();) {
+            const size_t comma = std::min(list.find(',', at), list.size());
+            const std::string path = list.substr(at, comma - at);
+            at = comma + 1;
+            if (path.empty()) continue;
+            try {
+                const strata::GgufFile g(path);
+                const strata::MetaValue* no = g.get("split.no");
+                const strata::MetaValue* count = g.get("split.count");
+                if (no == nullptr || count == nullptr || count->u < 2 || no->u >= count->u) {
+                    std::fprintf(stderr, "strata: %s %s: not a shard of a split model (no split.no / split.count)\n",
+                                 a.c_str(), path.c_str());
+                    return 2;
+                }
+                if (strata::shard_override((int) no->u + 1, (int) count->u) != nullptr) {
+                    std::fprintf(stderr, "strata: %s %s: shard %d of %d is given twice\n", a.c_str(), path.c_str(),
+                                 (int) no->u + 1, (int) count->u);
+                    return 2;
+                }
+                strata::shard_overrides().push_back({(int) no->u + 1, (int) count->u, path});
+                std::fprintf(stderr, "strata: %s: shard %d of %d from %s\n", a.c_str(), (int) no->u + 1,
+                             (int) count->u, path.c_str());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata: %s %s: %s\n", a.c_str(), path.c_str(), e.what());
+                return 2;
+            }
+        }
+    }
     for (int i = 1; i < argc; ++i) {   // setup's --bench: the machine and the kernels alone, no model loaded
         const std::string a = argv[i];
         if (a != "--hw-bench" && a != "--kernel-bench") continue;
@@ -2530,6 +2564,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
         else if (a == "--gpu") (void) next("--gpu");   // applied at startup, before the runtime
+        else if (a == "--ple" || a == "--shard") (void) next(a.c_str());   // applied at startup (gguf_split.hpp)
         else if (a == "--split-device") o.split_device = next("--split-device");
         else if (a == "--split-order") o.split_order_given = std::strcmp(next("--split-order"), "as-given") == 0;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
