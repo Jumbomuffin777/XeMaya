@@ -400,6 +400,16 @@ void PlainModel::q4_proj(const W& w, const float* x, float* y, int T, bool quant
         }
         return;
     }
+    // more rows than a launch takes (the MTP layer's hc rows a token): each slice quantized into xq_'s start, then
+    // multiplied (xq_ holds max_t rows of the widest input; the quantization takes 8 rows a launch as well)
+    if (quantize && T > kRows) {
+        for (int t0 = 0; t0 < T; t0 += kRows) {
+            const int n = std::min(kRows, T - t0);
+            k::native_quantize_q8_1(x + (size_t) t0 * (size_t) w.n_in, xq_, w.n_in, n, cs);
+            k::native_mmvq(w.type, w.data, xq_, y + (size_t) t0 * (size_t) w.n_out, w.n_in, w.n_out, n, cs);
+        }
+        return;
+    }
     if (quantize) k::native_quantize_q8_1(x, xq_, w.n_in, T, cs);
     for (int t0 = 0; t0 < T; t0 += kRows) {
         const int n = std::min(kRows, T - t0);
