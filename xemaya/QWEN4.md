@@ -89,9 +89,10 @@ Before the fix, this file stopped at the first draft window of 3 or more tokens:
 has hc rows a token, and the rows were quantized in one launch, which takes at most 8. Why the Q8_K_XL run above with
 `--spec 4` did not stop is not established.
 
-For comparison (not measured here): llama.cpp b12973's SYCL backend on the same B60 with the same file (262K slot,
-10 expert layers on the CPU, q8_0 K/V) decodes at about 47 tok/s and reads a prompt at about 157 tok/s at 160K
-context, and aborts during MTP drafting.
+For comparison (measured by others on the same B60 with the same file, not by XeMaya's runs): llama.cpp's SYCL
+backend reads a prompt at 182 tok/s at 2K tokens, 167 at 107K and 146 at 214K, and decodes at about 47 tok/s short
+and 36-38 tok/s at long context. (Its aborts during MTP drafting were seen on another configuration, a Q8 file on two
+other Arc cards, not on the B60.)
 
 ## Not verified, or not done
 
