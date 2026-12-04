@@ -11,6 +11,27 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-04: Qwen 4 inference with MTP, on one Arc card
+
+Run on an Arc Pro B65 with unsloth's Qwen4-35B-A3B UD-Q8_K_XL, against llama.cpp 74e7f4465 on the CPU. Details and
+numbers: [QWEN4.md](QWEN4.md).
+
+- **Implemented:** the plain engine runs qwen4exp files of Qwen 4's shape (Qwen3.8-Flash-Next's shape still goes to
+  the native engine). This covers the hyper-connection streams and mixers, the fused `attn_qkv_gate` and
+  `ssm_beta_alpha` products, the GDN sigmoid gate, the PLE (Engram) module at layer 1, the output mixer, QSA attention
+  (dense up to 2051 cells, the indexer's block selection past that) and the MTP layer for `--spec`.
+- **Verified on the GPU:**
+  - the same tokens as llama.cpp on a chat prompt;
+  - every traced point within 1% of the reference through layer 15 on a 5-token prompt;
+  - the top-1 token matching at every teacher-forced step of an open prompt, except at the reference's own 0.021 tie;
+  - the same 20 tokens after a 3,360-token prompt, with the selection choosing 512 of 840 blocks;
+  - identical greedy output with and without MTP drafting (86.8% of single drafts accepted).
+- **Speed:** 35.6 tok/s decode without drafts and 47.9 tok/s with one draft a window.
+- **Not verified:** other quantizations, contexts past 3,360 tokens, the batched prompt path (the prompt runs in decode
+  windows), multi-GPU splits, `--serve`, vision. The catalog still lists Qwen 4 as not offered to start.
+- **Shared code:** the MTP hand-off is `hand_w_` floats a row for Qwen 4 only; Qwen3.5/3.6 and GLM-5.3 keep
+  `n_embd`. GLM-5.3 and Qwen3.6 with `--spec` were **not re-run** after this change.
+
 ## 2026-12-03: issues #2-#5, Qwen 4 (server side), Engram tables, Inkling recognition (not on a GPU)
 
 Every item below was checked on the CPU device and with model headers only. **No GPU run was made: all GPU behaviour

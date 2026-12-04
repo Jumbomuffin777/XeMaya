@@ -4,39 +4,76 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 -->
 # Qwen 4 (Qwen4-35B-A3B) in XeMaya
 
-Status on 2026-12-03: **XeMaya recognises Qwen 4 files but cannot run Qwen 4 inference yet.** The server side
-(tokenizer, chat template, reasoning controls, tool-call parsing) is in place. The GPU engine is not. This page
-explains what works, what does not, and what the engine port needs.
+Status on 2026-12-04: **Qwen 4 runs in XeMaya's plain (runtime-shaped) engine on an Intel Arc GPU, including its MTP
+layer.** Correctness has been checked against llama.cpp on one quantization (unsloth UD-Q8_K_XL) with a few prompts.
+That is not yet enough to call the model supported: see "Not verified" below.
 
-## Why the engine refuses the file
+## How a qwen4exp file is run
 
-Qwen 4's GGUF uses the architecture name `qwen4exp`, the same one as Qwen3.8-Flash-Next. XeMaya's native `qwen4exp`
-path was written for Qwen3.8-Flash-Next, and its geometry is fixed at compile time: `ModelGeometry` (`include/strata/core/layout.hpp`) and roughly 200 places in
-about 40 source files use these constants. Qwen 4 has a different shape:
+Qwen 4 and Qwen3.8-Flash-Next share the architecture name `qwen4exp`. A file whose shape is the one the native engine
+has built in (Qwen3.8-Flash-Next) still goes to the native engine. Any other qwen4exp file, Qwen 4 included, goes to
+the plain engine, which reads its shapes from the GGUF (`src/core/plain_qwen4.cpp`, `src/kernels/xe/qwen4.cpp`). The
+plain engine follows llama.cpp's qwen4exp graph (#33626, 74e7f4465):
 
-| | Qwen3.8-Flash-Next | Qwen 4 (35B-A3B) |
-|---|---|---|
-| hidden size | 2560 | 2048 |
-| layers | 48 + 1 MTP | 40 + 1 MTP (`block_count` 41) |
-| attention heads / KV heads | 24 / 2 | 16 / 2 (head size 256) |
-| routed experts / used | 512 / top-10 | 256 / top-8 |
-| expert FFN | 640 | 512 (shared expert 512) |
-| hyper-connections low rank | 320 | 256 |
-| Engram (PLE) width | 160 | 128 (`embedding_length_per_layer_input`) |
-| attention tensors | separate q / k / v / gate | fused `attn_qkv_gate` [2048, 12288] |
-| SSM beta / alpha | separate | fused `ssm_beta_alpha` [2048, 64] |
-| hyper-connection inject | separate | fused `hc_attn/ffn_down_inject` [8192, 260] |
-| tokenizer pre-type | `qwen35` | `qwen4` (Qwen3.5's split with `ignore_merges`) |
-| layers without experts | none | allowed (`expert_count` 0 on a layer: dense FFN) |
+- **Hyper-connections:** the residual is 4 streams. Before each sub-layer a mixer (RMS norm per stream, the fused
+  `hc_*_down_inject` product, SiLU, `hc_*_up`, a sigmoid-gated mean) makes the sub-layer's input. After it, the
+  output enters each stream with weight 2 sigmoid(inject). The output mixer (`output_hc_*`) replaces the final norm.
+- **Fused tensors:** `attn_qkv_gate` (qkv | z) and `ssm_beta_alpha` (beta | alpha) are one product each, split after.
+  The GDN output gate is a sigmoid (Qwen3.5/3.6 use SiLU).
+- **PLE (Engram) at layer 1:** the n-gram hash on the host, the table rows dequantized from the file's mapping, the
+  key/value products, the per-stream gate, and the dilated causal convolution over a ring of past rows kept by
+  position. The token history is part of the conversation state.
+- **QSA attention:** up to top_k + ratio - 1 (2051) cells the attention is dense, which is exactly what the model
+  computes there. Past that the indexer chooses: raw indexer keys in a ring by position; each closed 4-cell block's
+  key pooled, normed and rotated to its first cell; the queries normed and rotated; the top 512 blocks plus the
+  open block attended. One known difference from llama.cpp: when the open block has fewer than 3 cells, the
+  selection's fixed width takes the remaining cells from the next-best block, where llama.cpp keeps whole blocks
+  only. `XEMAYA_QWEN4_DENSE=1` attends every cell instead (a comparison aid, not the model's attention).
+- **MTP (layer 40):** `eh_proj` of [enorm(token) | hnorm(stream)] for each stream of the trunk's residual (before the
+  output mixer), the block as in the trunk (its experts are BF16), then its own head mixer (`nextn.hc_head_*`).
+  `--spec N` drafts with it as for Qwen3.5/3.6.
 
-Loading a Qwen 4 file now stops at the architecture guard with a message that names Qwen 4. Before, it reported
-only the first key that differed. The model catalog (`tools/xemaya/catalog.py`) lists the file as family
-`qwen4`, state "unsupported", with the reason.
+`XEMAYA_Q4_TRACE=FILE` writes each window's rows at six points of every layer, for comparison with
+`llama-eval-callback`.
 
-The plain (runtime-shaped) path that runs Qwen3.5/3.6, GLM-5, DeepSeek-V4.1 and MiniMax-M3 does not take
-`qwen4exp` either: it has no hyper-connection, Engram or compressed-attention layers.
+## Verified on an Intel Arc Pro B65 (32 GB), UD-Q8_K_XL
 
-## What is done (checked without the model running)
+The reference is llama.cpp 74e7f4465 on the CPU backend, greedy, with each step's top-5 log-probabilities.
+
+| Check | Result |
+|---|---|
+| Chat prompt "capital of France", effort off (35 tokens) | Same 2 tokens (`Paris`, `<\|im_end\|>`). The runner-up log-probs are 12.115 vs 12.171 and 9.855 vs 9.866. |
+| Per-layer trace, 5-token prompt | Every traced point is within 1% of the reference through layer 15. A routing near-tie at layer 16 (token 2's eighth expert) causes the later drift. |
+| Open text prompt, 24 steps | Greedy output first differs at step 2, where the reference's own top two are 0.021 apart. Fed the reference's tokens at steps 3, 10, 11, 17, 18 and 19, the top-1 token matches each time. The chosen token's log-prob is within 0.2. The worst difference over the reference's top-5 is 1.1. |
+| Retrieval over 3,360 tokens (840 blocks, top 512 kept) | Same 20 tokens: "The vault code is 7319 and the courier is named Ottoline Brack." The worst top-5 log-prob difference is 2.8 with the selection and 2.9 with dense attention. |
+| MTP, 200 tokens | Greedy output identical with and without drafting. One draft a window: 86.8% accepted. `--spec 4`: 43% of drafts accepted, 2.29 tokens a window. |
+
+Speed on the B65, with experts beyond its VRAM in pinned RAM:
+
+| Run | Speed |
+|---|---|
+| Decode, no drafts | 35.6 tok/s |
+| Decode, one draft a window | 47.9 tok/s |
+| Decode, `--spec 4` | 40.3 tok/s |
+| Prompt, 3,360 tokens | 55 tok/s |
+| Decode after the 3,360-token prompt | 26 tok/s |
+
+One 200-token run decoded at 1.1 tok/s and did not reproduce. In that run the adaptive tier sent most windows to the
+CPU pool; the cause is not known.
+
+## Not verified, or not done
+
+- Other quantizations (only UD-Q8_K_XL has run), and the separate `mtp-*.gguf`.
+- Contexts past 3,360 tokens. The 1M context, and whether the indexer's chosen blocks equal llama.cpp's (only the
+  output was compared).
+- Prompts through the batched products: Qwen 4's prompt runs in decode windows (`--prompt-chunk` is forced to 0),
+  so long prompts are slow.
+- Splitting the model across GPUs, `--serve`, vision (`mmproj`), and layers with `expert_count` 0 (none in this file).
+- The OpenCL CPU device (a development aid) gave different log-probs from both llama.cpp and the GPU. Not
+  investigated.
+- `--kv int8` is turned off when the selection runs (its kernels read an FP16 cache).
+
+## Server side (checked without the model running)
 
 - **Tokenizer:** `tokenizer.ggml.pre = qwen4` (llama.cpp #33626): Qwen3.5's pattern with whole-token matches taken
   first. Checked against the token ids in Qwen/Qwen4-35B-A3B's tokenizer README with the vocabulary read from
@@ -58,32 +95,3 @@ The plain (runtime-shaped) path that runs Qwen3.5/3.6, GLM-5, DeepSeek-V4.1 and 
   size (`serve/test_qwen4_output.py`).
 - **Engram file:** see [ENGRAM.md](ENGRAM.md). `--ple` / `--shard` attach a separately published table.
 
-## What the engine port needs
-
-These are in dependency order. Each step needs a GPU run against llama.cpp's output to check it.
-
-1. **Make the geometry a runtime value.** Read `ModelGeometry` from the GGUF (the plain path already does this for
-   its models) and replace the compile-time constants in the qwen4exp path. This includes the router's
-   fixed top-10, the PLE width of 160, and the head counts the attention kernels use as template arguments. Qwen3.8
-   must still produce the same tokens.
-2. **Fused tensors.** Either split `attn_qkv_gate`, `ssm_beta_alpha` and the inject tensors into views when
-   loading (cheapest), or add GEMV kernels for the fused shapes. Views are enough if each part's rows are
-   contiguous, which their published shapes suggest.
-3. **Dense layers.** Run a layer with `expert_count` 0 as a dense FFN.
-4. **Compressed attention (`compress_ratios`)**, including the MTP layer's ratio of 4. Port it from llama.cpp
-   #33626 and check it against llama.cpp layer by layer.
-5. **MTP:** the main file contains the `nextn` tensors. The separate `mtp-*.gguf` is the same layer for
-   quantizations that leave it out.
-6. **Vision:** the `mmproj` files go through the existing image-encoder path once the text model runs.
-7. **Long context:** the KV cache size comes from the runtime head count. The 1M context needs the existing
-   paged/host KV tiers, which have not been measured for this model.
-
-Expert kernels are not expected to block the port. Unsloth's UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL and UD-Q8_K_XL use
-these expert pairs: IQ4_XS/Q4_K, Q4_K/Q6_K, Q5_K/Q5_K, Q5_K/Q6_K, Q6_K/Q6_K and Q8_0/Q8_0, plus BF16 for the MTP
-layer in UD-Q8_K_XL. All of them pass the GPU dispatch rule (`gpu_expert_supported`, which mirrors
-`native_expert_supported`) at 2048 × 512. No parity run has been done at that shape yet.
-
-## Verification still owed
-
-Nothing here has run Qwen 4 inference. That needs the engine port above, then the model's weights, checked against
-llama.cpp's output at each quantization that is to be supported.

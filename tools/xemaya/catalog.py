@@ -79,16 +79,17 @@ FAMILIES["inkling2_loop"] = INKLING
 # qwen4exp is two models' architecture: Qwen3.8-Flash-Next (the shape the engine's qwen4exp path is built for:
 # core/layout.hpp's ModelGeometry, 2560 wide, 48 layers, 24 query heads) and Qwen 4 (Qwen4-35B-A3B: 2048 wide, 40
 # layers, 16 heads, 256 experts, fused projections).  A qwen4exp file of any other shape is listed under this entry,
-# never as Qwen3.8: the engine refuses it at load (geometry_from_spec), so the catalog does too.
+# never as Qwen3.8: the plain engine runs it (src/core/plain_qwen4.cpp), checked from the command line only
+# (xemaya/QWEN4.md), so it is listed and not yet offered to start.
 QWEN38_SHAPE = {"embedding_length": 2560, "trunk_layers": 48, "attention.head_count": 24}
 QWEN4 = {
     "family": "qwen4", "label": "Qwen 4", "state": "unsupported", "tools": True, "reasoning": True,
     "vision": True, "draft": True,
-    "note": "Recognised (qwen4exp at Qwen 4's shape, its Engram table and its tokenizer); the engine's GPU path for "
-            "this shape is not implemented yet, so it is listed and not offered to start.",
+    "note": "Runs in the plain engine with its MTP layer, checked against llama.cpp from the command line on one "
+            "Arc card (UD-Q8_K_XL only); the server path is not checked yet, so it is listed and not offered to "
+            "start.",
     "args": [],
-    "requires": "the engine's Qwen 4 path (qwen4exp at {shape}; the engine runs qwen4exp at Qwen3.8-Flash-Next's "
-                "2560 x 48 layers only)"}
+    "requires": "a server check of the plain engine's Qwen 4 path (qwen4exp at {shape}; xemaya/QWEN4.md)"}
 # The Engram (per-layer n-gram) table: one tensor, in a shard of its own in the two-shard layout (unsloth's Qwen 4,
 # ISTA-DASLab's DeepSeek-V4.1).  Read by row from the file mapping, never put in VRAM.  Its row is 128 values (Qwen 4)
 # or the Engram head width (DeepSeek-V4.1), so only types with blocks of 32 or fewer values can store it: the
