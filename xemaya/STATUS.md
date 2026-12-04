@@ -11,6 +11,30 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-04: Inkling 2 Mini on an Arc Pro B65 (upstream Strata's engine), IQ1_S on the GPU
+
+- **Inkling, implemented:** upstream Strata's Inkling engine at v0.2.25, which includes #7153's SYCL checkpoints,
+  is vendored in `third_party/main/strata-inkling` (MIT). `tools/xemaya/build_inkling.sh` builds it as
+  `xemaya-inkling`. XeMaya changes one file:
+  - checkpoint limits now come from the model's state and host memory instead of 8 slots of 256 MiB;
+  - three XMX paths that gave wrong logits are off on Battlemage.
+
+  Details: [INKLING.md](INKLING.md).
+- **Inkling, verified on the B65:**
+  - Upstream's build, unchanged, gave wrong logits on the B65 (mean KL 15.5 against its own CPU backend).
+  - With the fix, logits agree with the CPU backend for the SQ-15 pack and the Q6_K GGUF at every batch size
+    checked: mean KL 0.008 to 0.014, top-1 94 to 96%.
+  - Two-turn chat through `--serve` is coherent. DSpark drafting does not change the output.
+  - The second turn resumes from the first turn's checkpoint, and all 12 slots keep checkpoints at
+    `--parallel 12`.
+  - Speed: 32 tok/s decode; 152 tok/s prompt, down from 678 with the wrong kernels.
+- **Inkling, not done:** the server does not start `xemaya-inkling` yet, so the catalog keeps Inkling files
+  "unsupported". Not run: tool calling, images, long context, concurrent conversations, the B70.
+- **IQ1_S expert kernel (#3):** `native_expert_parity` passes on the B65 at DeepSeek-V4.1-Flash's expert shape
+  (5120 x 2304) for iq1_s/iq1_s, iq1_m/iq1_m and iq1_s/iq2_xxs, with 0 failures and the GPU dequantization
+  bit-exact. It had only been run on the CPU device before. No IQ1 model file was at hand, so a whole-model run is
+  still to do.
+
 ## 2026-12-04: Qwen 4 inference with MTP, on one Arc card
 
 Run on an Arc Pro B65 with unsloth's Qwen4-35B-A3B UD-Q8_K_XL, against llama.cpp 74e7f4465 on the CPU. Details and

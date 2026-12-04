@@ -66,14 +66,15 @@ FAMILIES = {
         "args": ["--layer-split", "auto", "--mmap-experts", "--spec", "0"], "unreleased": True},
 }
 # Inkling (inkling2, and inkling2_loop for its looped-core layout): upstream Strata runs it in a separate engine
-# (engine/src/inkling2, `strata-inkling`, with a SYCL backend for Arc); XeMaya has not ported that engine yet
+# (engine/src/inkling2, `strata-inkling`, with a SYCL backend for Arc); XeMaya builds it (tools/xemaya/build_inkling.sh)
+# but its server does not start it yet, so the files stay unsupported here
 # (xemaya/INKLING.md), so its files are listed with the reason and not offered to start.
 INKLING = {
     "family": "inkling", "label": "Inkling", "state": "unsupported", "tools": True, "reasoning": True,
     "vision": True, "draft": False,
-    "note": "Recognised; XeMaya has no Inkling engine yet (upstream Strata's strata-inkling is not ported).",
+    "note": "Recognised; XeMaya builds upstream Strata's Inkling engine (xemaya-inkling) but its server does not start it yet.",
     "args": [],
-    "requires": "an Inkling engine (upstream Strata's strata-inkling, not yet in XeMaya: xemaya/INKLING.md)"}
+    "requires": "the server starting xemaya-inkling (upstream Strata's strata-inkling, built by tools/xemaya/build_inkling.sh; xemaya/INKLING.md)"}
 FAMILIES["inkling2"] = INKLING
 FAMILIES["inkling2_loop"] = INKLING
 # qwen4exp is two models' architecture: Qwen3.8-Flash-Next (the shape the engine's qwen4exp path is built for:
