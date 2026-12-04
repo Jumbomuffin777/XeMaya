@@ -500,6 +500,9 @@ private:
     void q4_ple(const Block& b, int T, strata::gpu::Stream cs);
     /// The window's tokens into the sequence's (the n-grams), and the PLE rows of each when this stage has the layer
     bool q4_rows(const int32_t* tokens, int T, int64_t pos, std::string& err);
+    /// q4_rows' host part for any number of tokens: the tokens into the sequence's, and (this stage has the PLE layer)
+    /// each one's PLE rows into dst [T][16 x 128] (the prompt path's chunks as well as the windows)
+    bool q4_ple_rows(const int32_t* tokens, int64_t T, int64_t pos, float* dst, std::string& err);
     /// The attention shapes with the file's indexer (plain_model.cpp's attn_shapes for Qwen 4)
     strata::kernels::QsaShapes q4_shapes() const;
     /// QSA past top_k cells: the indexer's keys and queries, the selection, the attention over each row's cells into
@@ -601,6 +604,19 @@ private:
         int32_t* mm_pos = nullptr;
         float *mm_iqr = nullptr, *mm_iq = nullptr, *mm_ikr = nullptr, *mm_ik = nullptr, *mm_scores = nullptr;
         int32_t *mm_sel = nullptr, *mm_cnt = nullptr;
+        // XeMaya: Qwen 4's (plain_prompt_qwen4.cpp): the streams [T][hc][n_embd], the mixers' rows, the fused products'
+        // output, the PLE's, the indexer's, the MTP layer's eh_proj input; positions: each row's own, the indexer
+        // heads', each row's block's first cell
+        float *q4_xs = nullptr, *q4_xn = nullptr, *q4_li = nullptr, *q4_lo = nullptr, *q4_g = nullptr,
+              *q4_inja = nullptr, *q4_injf = nullptr, *q4_qz = nullptr, *q4_ple_e = nullptr, *q4_val = nullptr,
+              *q4_gate = nullptr, *q4_gated = nullptr, *q4_ik = nullptr, *q4_iqr = nullptr, *q4_iq = nullptr,
+              *q4_mtpin = nullptr;
+        int32_t* q4_pos = nullptr;
+        static constexpr int64_t kQ4SelRows = 128;   ///< the selection's rows a launch (its scores and cells)
+        float* q4_scores = nullptr;        ///< kQ4SelRows rows of the blocks' scores (QSA selection on)
+        int32_t* q4_ids = nullptr;         ///< kQ4SelRows rows of chosen cells
+        float* h_q4ple = nullptr;          ///< pinned host: the chunk's PLE rows
+        int32_t* h_q4pos = nullptr;        ///< pinned host: q4_pos's values
         int32_t* h_meta = nullptr;         ///< pinned host: stage_ds41's records, T ints each
         float* h_eng = nullptr;            ///< pinned host: per Engram layer of the stage, T rows of table rows
         float* h_one = nullptr;            ///< pinned host: (1, 0, 0, 0) a token
@@ -775,6 +791,9 @@ private:
     bool ds41_engram_rows(int64_t e, int64_t p, float* dst) const;
     bool prompt_chunks_ds41(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits,
                             std::string& err, int64_t c_begin, int64_t c_end, const float* hand_in);
+    /// XeMaya: Qwen 4's prompt in chunks of batched products (plain_prompt_qwen4.cpp)
+    bool prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits,
+                             std::string& err, int64_t c_begin, int64_t c_end, const float* hand_in);
     int64_t hand_cap_ = 0;   ///< the rows hand_host_ was allocated for (the hand-off's later sections lie after them)
     /// What a cut of the layer split carries besides the streams and the lagging pre, for the blocks after it that
     /// read state made before it: the compressed rows of a KV-source block (each stage after the cut keeps its own

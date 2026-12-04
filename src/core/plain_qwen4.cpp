@@ -89,8 +89,8 @@ bool PlainModel::q4_check(std::string& err) {
         err = "plain model: Qwen 4 does not run as an encoder or with streamed blocks yet";
         return false;
     }
-    // the prompt path (plain_prompt.cpp) has one residual row a token: Qwen 4's prompts go through the windows
-    opt_.prompt_chunk = 0;
+    // the prompt in chunks of batched products: plain_prompt_qwen4.cpp (one GPU; a layer split's prompts go through
+    // the windows, load())
     if (!s.engram_layers.empty() && (s.engram_ngram < 2 || s.engram_ngram > 16 || s.engram_n_heads > 64 ||
                                      s.ple_conv_kernel < 1 || s.ple_eos < 0 ||
                                      s.engram_n_heads * s.engram_head_dim <= 0)) {
@@ -544,9 +544,18 @@ bool PlainModel::q4_rows(const int32_t* tokens, int T, int64_t pos, std::string&
         }
     }
     if (q4_in_mtp_) return true;   // the MTP layer: no PLE, and the trunk's tokens by position stay
+    return q4_ple_rows(tokens, T, pos, h_q4ple_, err);
+}
+
+bool PlainModel::q4_ple_rows(const int32_t* tokens, int64_t T, int64_t pos, float* dst_rows, std::string& err) {
+    const ModelSpec& s = spec_;
+    if (pos < 0 || pos + T > opt_.max_cells) {
+        err = "plain model: positions past the context";
+        return false;
+    }
     // a picture's cells stand in the image token, as llama.cpp's PLE input does (or the end of text without one)
     const int32_t img = (int32_t) (s.ple_image > 0 ? s.ple_image : s.ple_eos);
-    for (int t = 0; t < T; ++t) {
+    for (int64_t t = 0; t < T; ++t) {
         const int64_t p = pos + t;
         const bool picture =
             emb_rows_ != nullptr && p < (int64_t) emb_rows_->size() && (*emb_rows_)[(size_t) p] != nullptr;
@@ -558,7 +567,7 @@ bool PlainModel::q4_rows(const int32_t* tokens, int T, int64_t pos, std::string&
     const uint64_t* mul = s.engram_multipliers.data();   // one module (ple.layers has one entry in Qwen 4)
     const uint64_t* vocab = s.engram_vocab.data();
     const uint64_t* off = s.engram_offsets.data();
-    for (int t = 0; t < T; ++t) {
+    for (int64_t t = 0; t < T; ++t) {
         const int64_t p = pos + t;
         int64_t ctx[16];
         ctx[0] = h_q4tok_[p];
@@ -569,7 +578,7 @@ bool PlainModel::q4_rows(const int32_t* tokens, int T, int64_t pos, std::string&
             cut = cut || tk < 0 || tk == eos;
             ctx[j] = cut ? eos : tk;
         }
-        float* dst = h_q4ple_ + (size_t) t * (size_t) (NHd * HD);
+        float* dst = dst_rows + (size_t) t * (size_t) (NHd * HD);
         for (int64_t n = 2; n <= ng; ++n) {
             uint64_t mixed = (uint64_t) ctx[0] * mul[0];
             for (int64_t j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * mul[j];

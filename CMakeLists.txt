@@ -730,7 +730,7 @@ if(STRATA_ENABLE_XE)
   add_library(strata_prefill STATIC src/prefill/gemm.cpp src/prefill/kernels.cpp src/prefill/gdn_tc.cpp
                                     src/prefill/prefill.cpp src/prefill/moe_mmq.cpp src/prefill/plain_prompt.cpp
                                     src/prefill/plain_prompt_glm5.cpp
-                                    src/prefill/plain_prompt_ds41.cpp)
+                                    src/prefill/plain_prompt_ds41.cpp src/prefill/plain_prompt_qwen4.cpp)
   target_include_directories(strata_prefill PUBLIC include)
   target_link_libraries(strata_prefill PUBLIC strata_engine)
   # mmq::swiglu_quantize writes the bytes kernels::iq_mmq_quantize writes, and swiglu feeds both: the same

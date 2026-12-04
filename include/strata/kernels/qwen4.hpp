@@ -22,6 +22,8 @@
 
 namespace strata::kernels {
 
+struct QsaShapes;
+
 /// x [T][hc][N] = e [T][N] in every stream (the residual's start).
 void q4_hc_init(const float* e, float* x, int64_t N, int64_t hc, int64_t T, void* stream);
 
@@ -38,6 +40,10 @@ void q4_hc_combine(float* x, const float* out, const float* inject, int64_t N, i
 
 /// a [T][A] and b [T][B] from the rows of src [T][A + B] (a fused product's two parts).
 void q4_split_rows(const float* src, float* a, int64_t A, float* b, int64_t B, int64_t T, void* stream);
+
+/// dst [t] = [src [t][A .. A + B) | src [t][0 .. A)]: a fused product's two parts in the other order (Qwen 4's
+/// ssm_beta_alpha is beta | alpha; the prompt path's GDN gates read alpha | beta).  src and dst do not overlap.
+void q4_swap_parts(const float* src, int64_t A, int64_t B, float* dst, int64_t T, void* stream);
 
 /// gate [T][hc]: s = (kn [t][c] . qn [t][c]) / sqrt(N) over a stream's N values, gate = sigmoid(sgn(s) sqrt(max(|s|,
 /// 1e-6))).  kn and qn are the normed key and query streams, [T][hc][N].
@@ -69,4 +75,13 @@ void q4_idx_pool_store(const float* rows, const int32_t* pos, int64_t ID, int64_
 /// The MTP layer's eh_proj input: out [t][c] = [e [t] (N) | hn [t][c] (N)], a row of 2N for each token and stream.
 void q4_mtp_concat(const float* e, const float* hn, float* out, int64_t N, int64_t hc, int64_t T, void* stream);
 
+/// QSA's attention for `rows` query rows in one launch (the prompt path): row t attends to the cells ids [t][0 ..
+/// steps [t][kStepWidth]) (cap a row) of the paged FP16 pools, its queries q [t][n_head][head_dim] into
+/// attn [t][n_head][head_dim].  The arithmetic and its order are qsa_attend_step's over kv_gather_step's copy, so a
+/// row gives the decode window's bits; the cap must fit the work-group's local memory (cap + 32 floats).
+void q4_qsa_attend_rows(const float* q, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
+                        const int32_t* ids, int64_t cap, const int32_t* steps, int64_t step_stride, int64_t rows,
+                        const QsaShapes& s, float* attn, void* stream);
+
 }  // namespace strata::kernels
+

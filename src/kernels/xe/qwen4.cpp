@@ -4,14 +4,20 @@
 // src/kernels/xe/qwen4.cpp - Qwen 4's element-wise steps (include/strata/kernels/qwen4.hpp).
 #include "strata/kernels/qwen4.hpp"
 #include "strata/core/runtime.hpp"
+#include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/qsa.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_qwen4
 #include "strata/kernels/device_arch_tag.hpp"
 
+#include <cfloat>
 #include <cmath>
+#include <stdexcept>
+#include <string>
 
 namespace strata::kernels {
 
 class Q4PleGateKernel;
+class Q4AttendRowsKernel;
 
 namespace {
 sycl::queue& queue_for(void* stream) { return core::Runtime::get().stream(stream); }
@@ -66,6 +72,16 @@ void q4_hc_combine(float* x, const float* out, const float* inject, int64_t N, i
     const auto ev = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0], tc = i / N, t = tc / hc, j = i % N;
         x[i] += 2.0f * sigmoidf(inject[tc]) * out[t * N + j];
+    });
+    sync_if_needed(stream, ev);
+}
+
+void q4_swap_parts(const float* src, int64_t A, int64_t B, float* dst, int64_t T, void* stream) {
+    const int64_t W = A + B, n = T * W;
+    if (n <= 0) return;
+    const auto ev = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0], t = i / W, j = i % W;
+        dst[t * W + (j < A ? B + j : j - A)] = src[i];
     });
     sync_if_needed(stream, ev);
 }
@@ -184,6 +200,96 @@ void q4_mtp_concat(const float* e, const float* hn, float* out, int64_t N, int64
     const auto ev = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0], row = i / (2 * N), j = i % (2 * N), t = row / hc;
         out[i] = j < N ? e[t * N + j] : hn[row * N + (j - N)];
+    });
+    sync_if_needed(stream, ev);
+}
+
+void q4_qsa_attend_rows(const float* q, const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
+                        const int32_t* ids, int64_t cap, const int32_t* steps, int64_t step_stride, int64_t rows,
+                        const QsaShapes& s, float* attn, void* stream) {
+    if (rows <= 0) return;
+    constexpr int WARP = 32;
+    auto& queue = queue_for(stream);
+    const size_t smem = (size_t) (cap + 32) * sizeof(float);
+    const size_t limit = queue.get_device().get_info<sycl::info::device::local_mem_size>();
+    if (smem > limit || s.head_dim % WARP != 0 || s.n_head_kv < 1 || s.n_head % s.n_head_kv != 0 || s.page_size < 1)
+        throw std::invalid_argument("q4_qsa_attend_rows: a selection of " + std::to_string(cap) +
+                                    " cells or this attention shape is not taken");
+    const int n_head = (int) s.n_head, n_head_kv = (int) s.n_head_kv, head_dim = (int) s.head_dim;
+    const int page_size = (int) s.page_size;
+    const auto ev = queue.submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> s_w(sycl::range<1>((size_t) cap + 32), hd);
+        hd.parallel_for<Q4AttendRowsKernel>(
+            sycl::nd_range<1>((size_t) rows * n_head * head_dim, head_dim),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            // qsa_attend_step's arithmetic, in its order (the decode's bits), for row `t` of the batch, with K and V
+            // read from the pool through the page table instead of a gathered copy
+            const auto g = it.get_group();
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t t = (int64_t) it.get_group(0) / n_head;
+            const int h = (int) (it.get_group(0) % n_head);
+            const int d = (int) it.get_local_id(0);
+            const int bdim = head_dim;
+            const int32_t* row_ids = ids + t * cap;
+            const long long n_ids = (long long) steps[t * step_stride + kStepWidth];
+            const float* qr = q + (size_t) (t * n_head + h) * head_dim;
+            float* out = attn + (size_t) (t * n_head + h) * head_dim;
+            if (n_ids == 0) {
+                out[d] = 0.0f;
+                return;
+            }
+            const int kv = h / (n_head / n_head_kv);
+            const float scale = 1.0f / sycl::sqrt((float) head_dim);
+            const int lane = (int) sg.get_local_linear_id(), wid = (int) sg.get_group_linear_id();
+            const int nwarp = (bdim + WARP - 1) / WARP;
+            auto red = [&](int i) -> float& { return s_w[i]; };
+            auto w = [&](long long j) -> float& { return s_w[32 + j]; };
+            auto at = [&](long long j) {   // the cell's row of head kv in the pool, in halves
+                const int cell = row_ids[j];
+                const long long page = (long long) page_table[cell / page_size];
+                return ((page * n_head_kv + kv) * page_size + (cell % page_size)) * (long long) head_dim;
+            };
+            for (long long j = d; j < n_ids; j += bdim) {
+                const uint16_t* krow = k_pool + at(j);
+                float acc = 0.0f;
+                for (int i = 0; i < head_dim; ++i) acc += f32_from_f16(krow[i]) * qr[i];
+                w(j) = acc * scale;
+            }
+            sycl::group_barrier(g);
+            float mx = -FLT_MAX;
+            for (long long j = d; j < n_ids; j += bdim) mx = sycl::fmax(mx, w(j));
+            for (int o = 16; o > 0; o >>= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, o));
+            if (lane == 0) red(wid) = mx;
+            sycl::group_barrier(g);
+            if (wid == 0) {
+                mx = (lane < nwarp) ? red(lane) : -FLT_MAX;
+                for (int o = 16; o > 0; o >>= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, o));
+                if (lane == 0) red(0) = mx;
+            }
+            sycl::group_barrier(g);
+            mx = red(0);
+            sycl::group_barrier(g);
+            float sum = 0.0f;
+            for (long long j = d; j < n_ids; j += bdim) {
+                const float ex = sycl::exp(w(j) - mx);
+                w(j) = ex;
+                sum += ex;
+            }
+            for (int o = 16; o > 0; o >>= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+            if (lane == 0) red(wid) = sum;
+            sycl::group_barrier(g);
+            if (wid == 0) {
+                sum = (lane < nwarp) ? red(lane) : 0.0f;
+                for (int o = 16; o > 0; o >>= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+                if (lane == 0) red(0) = 1.0f / sum;
+            }
+            sycl::group_barrier(g);
+            const float inv = red(0);
+            sycl::group_barrier(g);
+            float acc = 0.0f;
+            for (long long j = 0; j < n_ids; ++j) acc += (w(j) * inv) * f32_from_f16(v_pool[at(j) + d]);
+            out[d] = acc;
+        });
     });
     sync_if_needed(stream, ev);
 }

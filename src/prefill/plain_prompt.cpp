@@ -1029,6 +1029,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                std::string& err, int64_t c_begin, int64_t c_end, const float* hand_in) {
     if (ds_) return prompt_chunks_ds41(tokens, n, pos, out, logits, err, c_begin, c_end, hand_in);   // XeMaya
     if (glm_) return prompt_chunks_glm5(tokens, n, pos, out, logits, err, c_begin, c_end, hand_in);
+    if (q4_) return prompt_chunks_qwen4(tokens, n, pos, out, logits, err, c_begin, c_end, hand_in);   // XeMaya
     PromptBufs& P = pb_;
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, NKV = nkv_, HV = s.ssm_dt_rank, HK = s.ssm_n_group;

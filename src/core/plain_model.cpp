@@ -462,6 +462,12 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
                      std::to_string(st->lb_) + ".." + std::to_string(st->le_ - 1);
         std::fprintf(stderr, "strata plain: a layer split: %s\n", where.c_str());
     }
+    if (q4_ && (partial || !next_.empty())) {
+        // XeMaya: Qwen 4 hands its streams (hc n_embd floats a row) from stage to stage, which the prompt path's
+        // hand-off (n_embd a row) does not carry yet: a layer split reads its prompts through the windows
+        for (PlainModel* st : chain()) st->opt_.prompt_chunk = 0;
+        std::fprintf(stderr, "strata plain: Qwen 4 over a layer split: prompts are read through the decode windows\n");
+    }
     if (partial && ds_) {
         // DeepSeek-V4.1's cut carries more than rows in a prompt chunk (DsCarry: sections laid out by each stage's
         // chunk capacity), which the link does not repack yet: its prompts go through the windows, whose hand-off is
@@ -1083,8 +1089,10 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
                                                    NH * (uint64_t) s.kda_head_dim})
                              : ds_ ? std::max<uint64_t>({4 * N, (uint64_t) (s.o_group_count * s.o_lora_rank),
                                                          (uint64_t) (s.engram_n_heads * s.engram_head_dim)})   // XeMaya
-                             : 0;
-    const uint64_t max_in = std::max<uint64_t>({N, ZV, NH * HD, FS, FF, has_mtp_ ? 2 * N : 0, gw});
+                             : q4_ ? (uint64_t) (q4_hc_ * s.n_embd) * (has_mtp_ ? 2 : 1)   // XeMaya: Qwen 4's
+                             : 0;   // (the streams into a mixer; the MTP layer's eh_proj input, hc rows of 2 N a token)
+    const uint64_t max_in = std::max<uint64_t>({N, ZV, NH * HD, FS, FF, has_mtp_ ? 2 * N : 0, gw,
+                                                q4_ ? (uint64_t) (s.engram_n_heads * s.engram_head_dim) : 0});
     b.T = T;
     b.gu_elems = (int64_t) (2 * FF * N);
     b.d_elems = (int64_t) (N * FF);
@@ -1097,6 +1105,10 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     for (const Block* bl : all)
         for (const W* w : {&bl->qkv, &bl->z, &bl->alpha, &bl->beta, &bl->ssm_out, &bl->q, &bl->k, &bl->v, &bl->o,
                            &bl->sh_gate, &bl->sh_up, &bl->sh_down})
+            b.gemm_elems = std::max<int64_t>(b.gemm_elems, (int64_t) w->n_in * w->n_out);
+    for (const Block* bl : all)   // XeMaya: Qwen 4's fused products, mixers, PLE and indexer
+        for (const W* w : {&bl->qkvz, &bl->ba, &bl->hc_attn.down_inject, &bl->hc_attn.up, &bl->hc_ffn.down_inject,
+                           &bl->hc_ffn.up, &bl->ple_key, &bl->ple_value, &bl->idx_q, &bl->idx_k})
             b.gemm_elems = std::max<int64_t>(b.gemm_elems, (int64_t) w->n_in * w->n_out);
     for (const GBlock& g : gblocks_)
         for (const W* w : {&g.hc_attn_fn, &g.hc_ffn_fn, &g.q, &g.k, &g.v, &g.f_a, &g.f_b, &g.beta, &g.g_a, &g.g_b, &g.q_a,
@@ -1165,7 +1177,8 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         dup_mixed = dup_mixed || k::iq_mmq_type_dup(f.gu_type) != k::iq_mmq_type_dup(up);
     }
     for (const Block* bl : all)
-        for (const W* w : {&bl->qkv, &bl->z, &bl->ssm_out, &bl->q, &bl->k, &bl->v, &bl->o})
+        for (const W* w : {&bl->qkv, &bl->z, &bl->ssm_out, &bl->q, &bl->k, &bl->v, &bl->o, &bl->qkvz, &bl->ba,
+                           &bl->hc_attn.up, &bl->hc_ffn.up, &bl->sh_gate, &bl->sh_up, &bl->sh_down})
             dup = dup || k::iq_mmq_type_dup(w->type);
     for (const GBlock& g : gblocks_)
         for (const W* w : {&g.q, &g.k, &g.v, &g.o, &g.q_a, &g.q_b, &g.ffn_gate, &g.ffn_down})
@@ -1224,6 +1237,23 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         take(b.d_meta, U * (uint64_t) kDsMeta * 4);
         take(b.g_ffg, U * FS * 4); take(b.g_ffu, U * FS * 4);
     }
+    if (q4_) {   // XeMaya: plain_prompt_qwen4.cpp
+        const uint64_t HC = (uint64_t) q4_hc_, D = HC * N, LR = (uint64_t) q4_lr_;
+        const uint64_t QZ = std::max<uint64_t>(C + ZV, 2 * HV);
+        const uint64_t PW = (uint64_t) std::max<int64_t>(1, s.engram_n_heads * s.engram_head_dim);
+        const uint64_t IH = (uint64_t) std::max<int64_t>(1, s.idx_n_head), ID = (uint64_t) std::max<int64_t>(1, s.idx_key_length);
+        const bool ple = !s.engram_layers.empty();
+        take(b.q4_xs, U * D * 4); take(b.q4_xn, U * D * 4); take(b.q4_li, U * (LR + HC) * 4); take(b.q4_lo, U * LR * 4);
+        take(b.q4_g, U * D * 4); take(b.q4_inja, U * HC * 4); take(b.q4_injf, U * HC * 4); take(b.q4_qz, U * QZ * 4);
+        take(b.q4_ple_e, ple ? U * PW * 4 : 0); take(b.q4_val, ple ? U * N * 4 : 0); take(b.q4_gate, ple ? U * HC * 4 : 0);
+        take(b.q4_gated, ple ? U * D * 4 : 0);
+        take(b.q4_ik, q4_sel_ ? U * ID * 4 : 0); take(b.q4_iqr, q4_sel_ ? U * IH * ID * 4 : 0);
+        take(b.q4_iq, q4_sel_ ? U * IH * ID * 4 : 0);
+        take(b.q4_mtpin, has_mtp_ ? U * HC * 2 * N * 4 : 0); take(b.q4_pos, U * (IH + 2) * 4);
+        const uint64_t SR = std::min<uint64_t>(U, (uint64_t) PromptBufs::kQ4SelRows);
+        take(b.q4_scores, q4_sel_ ? SR * (uint64_t) q4_max_blocks_ * 4 : 0);
+        take(b.q4_ids, q4_sel_ ? SR * (uint64_t) q4_cap_ * 4 : 0);
+    }
     dev_bytes = at;
     at = 0;
     auto hold = [&](auto*& ptr, uint64_t bytes) {
@@ -1237,6 +1267,10 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     hold(b.h_hn, U * N * 4); hold(b.h_cpu, (uint64_t) b.cpu_cap * N * 4); hold(b.h_cpu_row, (uint64_t) b.cpu_cap * 4);
     hold(b.h_nact, U * k::cpu::kNativeActBytes); hold(b.h_dense_bounds, 2 * sizeof(int32_t));
     hold(b.h_stage, 2 * (uint64_t) PromptBufs::kGroup * lay.max_blob);
+    if (q4_) {   // XeMaya: Qwen 4's
+        hold(b.h_q4ple, U * (uint64_t) std::max<int64_t>(1, s.engram_n_heads * s.engram_head_dim) * 4);
+        hold(b.h_q4pos, U * (uint64_t) (std::max<int64_t>(1, s.idx_n_head) + 2) * 4);
+    }
     if (ds_) {   // XeMaya
         hold(b.h_meta, U * (uint64_t) kDsMeta * 4);
         hold(b.h_eng, (uint64_t) std::max<size_t>(1, d_eng_local_.size()) * U *
