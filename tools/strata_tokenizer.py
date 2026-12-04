@@ -157,6 +157,9 @@ HUNYUANIMAGE3_PRE = "hunyuanimage3"
 PRE_TYPES = {
     "qwen35": (QWEN35_PATTERN, False, ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     "qwen2": (QWEN2_PATTERN, False, "llama.cpp de7fa0a3 src/llama-vocab.cpp L389 (LLAMA_VOCAB_PRE_TYPE_QWEN2)"),
+    # Qwen 4 (Qwen4-35B-A3B): Qwen3.5's split and vocabulary, encoded as tiktoken does (a piece that is a token is
+    # taken whole, ignore_merges): llama.cpp #33626 (74e7f44, merged 2026-12-03; MIT) src/llama-vocab.cpp "qwen4"
+    "qwen4": (QWEN35_PATTERN, True, "llama.cpp #33626 src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35, ignore_merges)"),
     "glm4": (CHATGLM4_PATTERN, True, "llama.cpp de7fa0a3 src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4)"),
     "glm5": (CHATGLM4_PATTERN, True, "llama.cpp de7fa0a3 src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4)"),
     HUNYUANIMAGE3_PRE: (QWEN2_PATTERN, True, "tencent/HunyuanImage-3.0*'s tokenizer.json, 2026-10-24"),
@@ -510,18 +513,31 @@ class Tokenizer:
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks), marks
 
     def token_bytes(self, i: int) -> bytes:
-        """The raw bytes of one token (a multi-byte character can be split across tokens)."""
+        """The raw bytes of one token (a multi-byte character can be split across tokens).
+
+        A CONTROL (type 3) or USER_DEFINED (type 4) token is a literal: its text is what the model emits, not a
+        string in the byte-level alphabet, so it decodes to its own UTF-8 - as llama.cpp's `token_to_piece` copies
+        those two classes as they are.  DeepSeek-V4.1's `<｜end▁of▁sentence｜>` and `｜DSML｜` carry U+FF5C and
+        U+2581, which the alphabet does not have (#2).  A character outside the alphabet in any other token is
+        taken as its own UTF-8 too, rather than failing the reply that contains it.
+        """
         cache = self._bytes_cache
         b = cache.get(i)
         if b is None:
             if i < 0 or i >= len(self.tokens):
                 raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
+            text = self.tokens[i]
+            types = self.token_types
+            if types is not None and i < len(types) and types[i] in (3, 4):
+                b = cache[i] = text.encode("utf-8")
+                return b
             raw = bytearray()
-            for ch in self.tokens[i]:
+            for ch in text:
                 v = UNICODE_TO_BYTE.get(ch)
                 if v is None:
-                    raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, ch))
-                raw.append(v)
+                    raw.extend(ch.encode("utf-8"))
+                else:
+                    raw.append(v)
             b = cache[i] = bytes(raw)
         return b
 

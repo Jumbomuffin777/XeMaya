@@ -327,6 +327,72 @@ def toy() -> ST.Tokenizer:
     return ST.Tokenizer(tokens, merges)
 
 
+def deepseek_like() -> ST.Tokenizer:
+    """The byte alphabet plus DeepSeek-V4.1's literals: a CONTROL end-of-sentence and a USER_DEFINED DSML marker,
+    both spelled with U+FF5C (and U+2581), which the byte-level alphabet does not have (#2)."""
+    tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
+    types = [1] * 256
+    tokens += ["<\uff5cend\u2581of\u2581sentence\uff5c>", "\uff5cDSML\uff5c", "<|im_end|>", "\u2581stray"]
+    types += [3, 4, 3, 1]
+    return ST.Tokenizer(tokens, [], token_types=types)
+
+
+class SpecialTokenBytes(unittest.TestCase):
+    """#2: token_bytes() raised KeyError on special tokens outside the byte alphabet, which failed every reply that
+    ended on DeepSeek-V4.1's end-of-sentence token (the loop guard re-decodes it) and every DSML tool call."""
+
+    def test_control_and_user_defined_tokens_decode_to_their_literal_text(self):
+        t = deepseek_like()
+        eos, dsml, im_end = 256, 257, 258
+        self.assertEqual(t.token_bytes(eos), "<\uff5cend\u2581of\u2581sentence\uff5c>".encode("utf-8"))
+        self.assertEqual(t.token_bytes(dsml), "\uff5cDSML\uff5c".encode("utf-8"))
+        self.assertEqual(t.token_bytes(im_end), b"<|im_end|>")
+        self.assertEqual(t.decode([eos], errors="strict"), "<\uff5cend\u2581of\u2581sentence\uff5c>")
+        # warm: the cache returns the same bytes
+        self.assertEqual(t.token_bytes(dsml), "\uff5cDSML\uff5c".encode("utf-8"))
+
+    def test_literals_round_trip_through_encode(self):
+        t = deepseek_like()
+        text = "call \uff5cDSML\uff5c tool<\uff5cend\u2581of\u2581sentence\uff5c>"
+        ids = t.encode(text, parse_special=True)
+        self.assertIn(256, ids)
+        self.assertIn(257, ids)
+        self.assertEqual(t.decode(ids, errors="strict"), text)
+
+    def test_normal_token_outside_the_alphabet_falls_back_to_utf8(self):
+        t = deepseek_like()
+        self.assertEqual(t.token_bytes(259), "\u2581stray".encode("utf-8"))
+
+    def test_byte_level_tokens_are_unchanged(self):
+        t = deepseek_like()
+        for b in range(256):
+            self.assertEqual(t.token_bytes(b), bytes([b]))
+        text = "caf\u00e9 \u65e5\u672c\u8a9e \U0001f642\r\n"
+        self.assertEqual(t.decode(list(text.encode("utf-8")), errors="strict"), text)
+
+
+class Qwen4Pre(unittest.TestCase):
+    """Qwen 4's `tokenizer.ggml.pre = qwen4`: Qwen3.5's split with ignore_merges (llama.cpp #33626)."""
+
+    def test_pre_type(self):
+        pattern, ignore_merges, _ = ST.PRE_TYPES["qwen4"]
+        self.assertEqual(pattern, ST.PRE_TYPES["qwen35"][0])
+        self.assertTrue(ignore_merges)
+        self.assertFalse(ST.PRE_TYPES["qwen35"][1])
+
+    @unittest.skipUnless(os.environ.get("STRATA_QWEN4_GGUF"), "STRATA_QWEN4_GGUF: a Qwen 4 GGUF (its header suffices)")
+    def test_official_ids(self):
+        """The ids of Qwen/Qwen4-35B-A3B's README-tokenizer.md (the reference encoder's), the message text as plain
+        text: `<think>` in a user message is text there, not the control token."""
+        t = ST.Tokenizer.from_gguf(os.environ["STRATA_QWEN4_GGUF"])
+        self.assertEqual(t.pre, "qwen4")
+        self.assertEqual(t.encode("Reasoning effort is set to high."), [24342, 286, 4879, 369, 716, 310, 1496, 13])
+        self.assertEqual(t.encode("Write a Python function to merge two sorted linked lists."),
+                         [7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278, 11140, 13])
+        self.assertEqual(t.encode(" <think>", plain=[(0, 8)]), [361, 26003, 29])
+        self.assertEqual(t.encode("<|im_start|>assistant\n<think>", parse_special=True), [248045, 74455, 198, 248068])
+
+
 class PieceCache(unittest.TestCase):
     def test_same_ids_cold_warm_and_off(self):
         rng = random.Random(7)
