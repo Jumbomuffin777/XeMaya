@@ -66,7 +66,10 @@ Inkling is built and run from the source with `tools/xemaya/build_inkling.sh`, n
 
 - Built from a clean export of the tagged commit with `tools/xemaya/release.sh`; its 16 host and CPU-device parity tests
   (GLM, DeepSeek and MiniMax kernel parity) pass on the OpenCL CPU device. No GPU was opened for the build.
-- Installed from the archive in a clean container: see the result under [Files](#files) below; nothing else was run.
+- Installed from the archive in a clean Ubuntu 26.04 container (not 24.04 as for beta.1): checksums, `setup`, the
+  CPU-device selftest and the parity tests (glm5, ds41) pass, and the server answers against its mock engine. `doctor`
+  exits 1 there because the container has no GPU, as expected.
+- The build's host and CPU-device tests: 16 of 16 passed (`tests.log`).
 - On GPUs: not run with this release build. The Qwen 4 and Inkling numbers above are from development builds of the
   commits listed in the records.
 

@@ -11,6 +11,23 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-05: XeMaya 0.2.0 prepared (CPU only; the release build has no GPU run)
+
+- **Release files:** `xemaya/RELEASE-0.2.0.md`, CHANGELOG 0.2.0, version `0.2.0` in `CMakeLists.txt`, README and INSTALL
+  (Qwen 4 and Inkling marked experimental). Commit 36dc365a2 on `xemaya/release-0.2.0`; not pushed, not tagged.
+- **Built** with `tools/xemaya/release.sh` from 36dc365a2 (icpx 2026.2, contrib mode, CPU-only host build): 16 of 16 tests passed
+  on the OpenCL CPU device (`tests.log`).
+- **Artifacts** in the release-tools folder `pub-020/`: `xemaya-0.2.0-linux-x86_64.tar.xz` (15,870,088 bytes, sha256
+  `9a650a9f8651a6b25760f5f93d8da4764f8dc184787160dae188ce4a15acd23a`), `xemaya-0.2.0-source.tar.gz` (7,672,356 bytes, sha256
+  `8eec22a8c68eae415d864c9ec1de2b1541608ec5ec0ac512a1d3920f400036df`), `SHA256SUMS` (both verified).
+- **Clean install (Ubuntu 26.04.1 container, the local image; beta.1 used 24.04):** checksums OK, `setup` exit 0, `selftest --cpu`
+  PASS, glm5 and ds41 CPU-device parity PASS, `doctor` exit 1 (no GPU, expected), the mock server answered a chat request.
+- **Not run:** any GPU check of the 0.2.0 build; Qwen 4 and Inkling numbers are the development builds' records.
+- **Secret/privacy scan** of `xemaya/main..HEAD`: no IP addresses, e-mail addresses, home paths or key-like tokens in the added lines.
+- **Open for the lead:** the release notes' Qwen 4 prefill rows are pre-split-K; the same-session post-split-K prefill numbers
+  in QWEN4.md (560 / 1,021 / 918 / 746 tok/s) do not state how much of each prompt was read, so they are not in the notes.
+  The Qwen 4 B60 runs predate the owner's B60 rule in AGENTS.md; confirm the owner allowed them.
+
 ## 2026-12-05: Qwen 4 on an Arc Pro B60: the batched prompt, retrieval to 127K, tool calls through `--serve`
 
 - **Fixed:** the batched prompt path ran the QSA selection on rows whose context is still at most top_k + ratio - 1
