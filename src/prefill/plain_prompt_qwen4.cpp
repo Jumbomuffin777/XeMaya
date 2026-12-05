@@ -333,9 +333,22 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                             k::qsa_block_scores(ipool, q4_dead_, P.q4_iq + t0 * IH * ID, st0, m, q4_max_blocks_, qsel,
                                                 P.q4_scores, cs, active);
                             k::qsa_block_topk(P.q4_scores, st0, m, q4_max_blocks_, q4_cap_, qsel, P.q4_ids, cs);
-                            k::q4_qsa_attend_rows(P.qcur + t0 * NH * HD, k_pool_[(size_t) a], v_pool_[(size_t) a],
-                                                  page_table_, P.q4_ids, q4_cap_, st0, k::kStepCount, m, qsel,
-                                                  P.attn + t0 * NH * HD, cs);
+                            if (q4_attend_gather()) {
+                                k::q4_qsa_attend_rows(P.qcur + t0 * NH * HD, k_pool_[(size_t) a], v_pool_[(size_t) a],
+                                                      page_table_, P.q4_ids, q4_cap_, st0, k::kStepCount, m, qsel,
+                                                      P.attn + t0 * NH * HD, cs);
+                                continue;
+                            }
+                            // the decode's split-K kernel (q4_attention's), as many rows a launch as the scratch takes
+                            const int64_t per_q = (int64_t) k::qsa_decode_attn_scratch_floats(q4_cap_, qsel);
+                            const int64_t nq_max = std::max<int64_t>(
+                                1, std::min<int64_t>((int64_t) opt_.max_t * attn_scratch_floats_ / per_q, 4096));
+                            for (int64_t t = 0; t < m; t += nq_max) {
+                                const int64_t nq = std::min<int64_t>(nq_max, m - t);
+                                k::qsa_decode_attn_batch(P.qcur + (t0 + t) * NH * HD, kv_pools((size_t) a),
+                                                         P.q4_ids + t * q4_cap_, st0 + t * k::kStepCount, q4_cap_, qsel,
+                                                         attn_scratch_, P.attn + (t0 + t) * NH * HD, nq, cs);
+                            }
                         }
                     } else {
                         dense_rows(0, T);

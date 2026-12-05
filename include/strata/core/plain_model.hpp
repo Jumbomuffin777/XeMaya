@@ -819,8 +819,10 @@ private:
     /// windows: 0 the mHC mixes and norms, 1 the attention's projections, 2 the state and the indexer, 3 the
     /// attention, 4 its output, 5 the router and the shared expert, 6 the routed experts, 7 the combine and the head
     void dprof(int k, strata::gpu::Stream cs);
+    void q4_fine(int k, strata::gpu::Stream cs);
+    static bool q4_attend_gather();
     bool dprof_on_ = false;
-    double dprof_ms_[8] = {};
+    double dprof_ms_[16] = {};   // 8..15: XEMAYA_DECODE_PROFILE=2's finer parts (Qwen 4)
     int64_t dprof_n_ = 0;
     std::chrono::steady_clock::time_point dprof_t_;
     void record_dattn(const DBlock& b, int64_t l, int T, strata::gpu::Stream cs);

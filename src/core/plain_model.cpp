@@ -2608,6 +2608,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             k::q4_split_rows(q4_qz_, qkv_, C, z_, ZV, T, cs);
             proj(b.ba, hn_, q4_qz_, T, false);
             k::q4_split_rows(q4_qz_, beta_, HV, alpha_, HV, T, cs);
+            q4_fine(12, cs);
         } else {
             proj(b.qkv, hn_, qkv_, T, false);
             proj(b.z, hn_, z_, T, false);
@@ -2632,12 +2633,14 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
                 k::copy_from_mapped(conv_snap_[(size_t) b.gdn][(size_t) t], hist, C * (s.ssm_d_conv - 1), cs);
         }
         k::native_gdn_beta_gate(beta_, HV * T, cs);
+        if (q4_) q4_fine(13, cs);
         // the recurrence over the window's rows in one launch (the state read and written once, the rows' states
         // to go back to written beside): one launch a row read and wrote the 2 MiB state of Qwen3.6's 32 heads each
         // time, 45 us a row on the RX 9060 XT (2026-10-15)
         float* snaps[k::kNativeGdnMaxSnaps] = {};
         for (int t = 0; t < n_snaps; ++t) snaps[t] = gdn_snap_[(size_t) b.gdn][(size_t) t];
         k::native_gdn_step_rows(state, hc_, C, gate_, beta_, o_, ZV, T, snaps, n_snaps, gs, cs);
+        if (q4_) q4_fine(14, cs);
         k::native_gdn_out_norm(o_, z_, b.ssm_norm, y_, HV * T, S, eps, cs);
         proj(b.ssm_out, y_, mix_, T, true);
         if (q4_) dprof(2, cs);
@@ -2810,6 +2813,11 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err) 
                                  "%.2f, combine and head %.2f\n",
                          T, dprof_ms_[0] / 64, dprof_ms_[1] / 64, dprof_ms_[2] / 64, dprof_ms_[3] / 64,
                          dprof_ms_[4] / 64, dprof_ms_[5] / 64, dprof_ms_[6] / 64, dprof_ms_[7] / 64);
+            if (dprof_ms_[8] + dprof_ms_[12] > 0)
+                std::fprintf(stderr, "strata plain: decode profile, finer: mixers' norm %.2f, down_inject %.2f, "
+                                     "split and up %.2f, mix %.2f; GDN products %.2f, conv and gates %.2f, "
+                                     "recurrence %.2f\n", dprof_ms_[8] / 64, dprof_ms_[9] / 64, dprof_ms_[10] / 64,
+                             dprof_ms_[11] / 64, dprof_ms_[12] / 64, dprof_ms_[13] / 64, dprof_ms_[14] / 64);
             for (double& v : dprof_ms_) v = 0;
         }
     }

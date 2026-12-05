@@ -423,11 +423,31 @@ void PlainModel::q4_mix(const Block::Hc& h, float* inject, int T, strata::gpu::S
     const int64_t N = spec_.n_embd, HC = q4_hc_;
     const float eps = (float) spec_.rms_eps;
     k::native_qsa_rms_norm_grouped(xw_, h.norm, q4_xn_, (int) N, (int) HC, (int) (T * HC), eps, cs);
+    q4_fine(8, cs);
     q4_proj(h.down_inject, q4_xn_, q4_li_, T, true, cs);
+    q4_fine(9, cs);
     k::q4_hc_split(q4_li_, q4_lr_, HC, 1.0f / (float) HC, q4_lo_, inject, T, cs);
     q4_proj(h.up, q4_lo_, q4_g_, T, true, cs);
+    q4_fine(10, cs);
     k::q4_hc_mix(q4_xn_, q4_g_, hn_, N, HC, T, cs);
     k::native_quantize_q8_1(hn_, xq_, (int) N, T, cs);   // the sub-layer's products that take q8_1 read it
+    q4_fine(11, cs);
+}
+
+bool PlainModel::q4_attend_gather() {   // XEMAYA_QWEN4_ATTEND=gather: the selection's attention as before (above)
+    static const bool gather = [] {
+        const char* e = std::getenv("XEMAYA_QWEN4_ATTEND");
+        return e != nullptr && std::strcmp(e, "gather") == 0;
+    }();
+    return gather;
+}
+
+void PlainModel::q4_fine(int k, strata::gpu::Stream cs) {   // XEMAYA_DECODE_PROFILE=2: the finer parts
+    static const bool fine = [] {
+        const char* e = std::getenv("XEMAYA_DECODE_PROFILE");
+        return e != nullptr && e[0] == '2';
+    }();
+    if (fine) dprof(k, cs);
 }
 
 void PlainModel::q4_head(int T, strata::gpu::Stream cs) { q4_head_of(q4_out_, xw_, T, cs); }
@@ -524,11 +544,7 @@ void PlainModel::q4_attention(const Block& b, int64_t a, int T, strata::gpu::Str
     // selection, every row in one launch.  The B60 at 32K cells (2026-12-05): the gather into a copy and the
     // one-work-group-a-head kernel after it took 0.5 ms a layer, a fifth of the decode.  XEMAYA_QWEN4_ATTEND=gather
     // runs that pair still (a comparison: the same attention, the sums in another order)
-    static const bool gather = [] {
-        const char* e = std::getenv("XEMAYA_QWEN4_ATTEND");
-        return e != nullptr && std::strcmp(e, "gather") == 0;
-    }();
-    if (!gather) {
+    if (!q4_attend_gather()) {
         k::qsa_decode_attn_batch(qcur_, kv_pools((size_t) a), q4_ids_, step_, q4_cap_, qs, attn_scratch_, attn_, T, cs);
         return;
     }
