@@ -282,6 +282,25 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                     else
                         k::kv_append_steps(k_pool_[(size_t) a], v_pool_[(size_t) a], page_table_, P.steps,
                                            k::kStepCount, P.kcur, P.vcur, (int) (NKV * HD), (int) T, qs, cs);
+                    // the dense attention of rows [t_begin, t_begin + cnt) (every cell is the model's up to top_k + ratio
+                    // - 1 cells): the prompt attention, else the decode's kernel over every cell up to each row's own
+                    auto dense_rows = [&](int64_t t_begin, int64_t cnt) {
+                        if (cnt <= 0) return;
+                        const k::QsaAttnPools pools = kv_pools((size_t) a);
+                        const int64_t cap = std::min<int64_t>(opt_.max_cells, pa + t_begin + cnt);
+                        const int64_t per_q = (int64_t) k::qsa_decode_attn_scratch_floats(cap, qs);
+                        const int64_t nq_max = std::max<int64_t>(
+                            1, std::min<int64_t>((int64_t) opt_.max_t * attn_scratch_floats_ / per_q, 4096));
+                        const bool batched = prompt_attn_on && !opt_.kv_int8 &&
+                                             k::prompt_attn(P.qcur + t_begin * NH * HD, k_pool_[(size_t) a],
+                                                            v_pool_[(size_t) a], page_table_, pa + t_begin, cnt, qs,
+                                                            P.attn + t_begin * NH * HD, cs);
+                        for (int64_t t = t_begin; !batched && t < t_begin + cnt; t += nq_max) {
+                            const int nq = (int) std::min<int64_t>(nq_max, t_begin + cnt - t);
+                            k::qsa_dense_attn_batch(P.qcur + t * NH * HD, pools, P.steps + t * k::kStepCount, cap, qs,
+                                                    attn_scratch_, P.attn + t * NH * HD, nq, cs);
+                        }
+                    };
                     if (q4_sel_) {
                         // QSA (q4_attention): the raw keys into their ring and each block they close pooled, normed,
                         // rotated and stored, a slice of max_t rows at a time (the ring holds max_t + ratio rows)
@@ -301,8 +320,13 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                         // on the cells where they lie), kQ4SelRows rows a launch
                         prod(b.idx_q, P.hn, T, P.q4_iqr);
                         norm_rope(P.q4_iqr, ID, b.idx_q_norm, P.q4_iq, IH, pos_iq, ID, T);
+                        // rows whose context is at most top_k + ratio - 1 cells keep every block: the model's attention
+                        // there is the dense one, which they take (the selection over them did not give the windows'
+                        // logits on short chat prompts: 4.2 apart at a 42-token prompt's first step on the B60)
+                        const int64_t t_sel = std::clamp<int64_t>(s.idx_top_k + r - 1 - pa, 0, T);
+                        dense_rows(0, t_sel);
                         const int64_t SR = std::min<int64_t>(P.T, PromptBufs::kQ4SelRows);
-                        for (int64_t t0 = 0; t0 < T; t0 += SR) {
+                        for (int64_t t0 = t_sel; t0 < T; t0 += SR) {
                             const int64_t m = std::min(SR, T - t0);
                             const int32_t* st0 = P.steps + t0 * k::kStepCount;
                             const int64_t active = std::min<int64_t>(q4_max_blocks_, (pa + t0 + m) / r + 1);
@@ -314,21 +338,7 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                                                   P.attn + t0 * NH * HD, cs);
                         }
                     } else {
-                        // the dense attention (every cell is the model's up to top_k + ratio - 1 cells): the prompt
-                        // attention, else the decode's kernel over every cell up to each row's own
-                        const k::QsaAttnPools pools = kv_pools((size_t) a);
-                        const int64_t cap = std::min<int64_t>(opt_.max_cells, pa + T);
-                        const int64_t per_q = (int64_t) k::qsa_decode_attn_scratch_floats(cap, qs);
-                        const int64_t nq_max = std::max<int64_t>(
-                            1, std::min<int64_t>((int64_t) opt_.max_t * attn_scratch_floats_ / per_q, 4096));
-                        const bool batched = prompt_attn_on && !opt_.kv_int8 &&
-                                             k::prompt_attn(P.qcur, k_pool_[(size_t) a], v_pool_[(size_t) a],
-                                                            page_table_, pa, T, qs, P.attn, cs);
-                        for (int64_t t = 0; !batched && t < T; t += nq_max) {
-                            const int nq = (int) std::min<int64_t>(nq_max, T - t);
-                            k::qsa_dense_attn_batch(P.qcur + t * NH * HD, pools, P.steps + t * k::kStepCount, cap, qs,
-                                                    attn_scratch_, P.attn + t * NH * HD, nq, cs);
-                        }
+                        dense_rows(0, T);
                     }
                     const float* ao = P.attn;
                     if (has_gate_) {
