@@ -2596,6 +2596,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         if (b.ple) q4_ple(b, T, cs);
         q4_mix(b.hc_attn, q4_inj_a_, T, cs);
         q4_trace(ml, 0, hn_, N, T, cs);
+        dprof(0, cs);
     } else {
         k::native_qsa_rms_norm_weighted_q8_1(x_, b.attn_norm, hn_, xq_, (int) N, T, eps, cs);
     }
@@ -2639,6 +2640,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         k::native_gdn_step_rows(state, hc_, C, gate_, beta_, o_, ZV, T, snaps, n_snaps, gs, cs);
         k::native_gdn_out_norm(o_, z_, b.ssm_norm, y_, HV * T, S, eps, cs);
         proj(b.ssm_out, y_, mix_, T, true);
+        if (q4_) dprof(2, cs);
     } else {
         const int64_t a = b.attn;
         proj(b.q, hn_, qfull_, T, false);
@@ -2657,15 +2659,18 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
             else
                 k::kv_append_step(k_pool_[(size_t) a], v_pool_[(size_t) a], page_table_, st, kc, vc, qs, cs);
         }
+        if (q4_) dprof(1, cs);
         if (mm_) mm_attention(b, a, T, qcur_, attn_, cs);   // XeMaya: MiniMax-M3's sparse attention
         else if (q4_sel_) q4_attention(b, a, T, cs);         // XeMaya: Qwen 4's QSA past top_k cells
         else k::qsa_dense_attn_batch(qcur_, kv_pools((size_t) a), step_, opt_.max_cells, qs, attn_scratch_, attn_, T, cs);
+        if (q4_) dprof(3, cs);
         if (has_gate_) {
             k::native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
             proj(b.o, attn32_, mix_, T, true);
         } else {
             proj(b.o, attn_, mix_, T, true);
         }
+        if (q4_) dprof(4, cs);
     }
     if (q4_) {   // XeMaya, Qwen 4: into every stream
         q4_trace(ml, 1, mix_, N, T, cs);
@@ -2726,6 +2731,7 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
     if (q4_) {   // XeMaya, Qwen 4: the FFN's mixer
         q4_mix(b.hc_ffn, q4_inj_f_, T, cs);
         q4_trace(ml, 3, hn_, N, T, cs);
+        dprof(0, cs);
     }
     else if (sh_q8) k::native_qsa_rms_norm_weighted_q8_1(x_, b.post_norm, hn_, xq_, (int) N, T, eps, cs);
     else k::native_qsa_rms_norm_weighted(x_, b.post_norm, hn_, (int) N, T, eps, cs);
@@ -2748,13 +2754,16 @@ bool PlainModel::record_block(const Block& b, int64_t ml, int T, uint32_t& ring,
         k::native_mmvq(b.sh_down.type, b.sh_down.data, xq_, shared_, (int) FS, (int) N, T, cs);
         k::f32_gemv_fp32_mmvf_multi(hn_, N, b.sh_gate_inp, sh_g_, 1, N, 1, T, cs);
     }
+    if (q4_) dprof(5, cs);
     if (!moe_experts(ml, ring, T, segs, cs, err)) return false;
+    if (q4_) dprof(6, cs);
     k::native_moe_combine_multi(win_.parts(), w_, has_shared_ ? shared_ : nullptr, moe_out_, N, K, T, cs,
                                 has_shared_ ? sh_g_ : nullptr);
     if (q4_) {   // XeMaya, Qwen 4
         q4_trace(ml, 4, moe_out_, N, T, cs);
         k::q4_hc_combine(xw_, moe_out_, q4_inj_f_, N, q4_hc_, T, cs);
         q4_trace(ml, 5, xw_, q4_hc_ * N, T, cs);
+        dprof(7, cs);
     } else {
         k::add_inplace(x_, moe_out_, (int64_t) T * N, cs);
     }
@@ -2778,6 +2787,10 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err) 
     }
     k::copy_i32_from_mapped(step_, m_step_, (int64_t) T * k::kStepCount, cs);
     k::copy_i32_from_mapped(pos_, m_pos_, (int64_t) opt_.max_t * (NH + NKV + 1 + q4_pos_extra_), cs);
+    if (dprof_on_) {   // XEMAYA_DECODE_PROFILE (Qwen 4): the parts of each block timed, as record_window_ds41's
+        strata::gpu::stream_sync(cs);
+        dprof_t_ = std::chrono::steady_clock::now();
+    }
     uint32_t ring = 0;
     for (int64_t l = lb_; l < le_; ++l)
         if (!record_block(blocks_[(size_t) l], s.moe_index(l), T, ring, segs_[(size_t) T], cs, err)) return false;
@@ -2788,6 +2801,18 @@ bool PlainModel::record_window(int T, strata::gpu::Stream cs, std::string& err) 
     if (q4_) q4_head(T, cs);   // XeMaya, Qwen 4: the output mixer is its final norm
     else k::native_qsa_rms_norm_weighted(x_, out_norm_, hn_, (int) N, T, eps, cs);
     head_logits(hn_, T, cs);   // the tokens are picked after the graph (forward), with the run's sampler
+    if (dprof_on_ && q4_) {
+        dprof(7, cs);
+        if (++dprof_n_ % 64 == 0) {
+            std::fprintf(stderr, "strata plain: decode profile, ms a window of %d (64 windows): mixers, PLE and "
+                                 "combines %.2f, attention projections and cache %.2f, GDN %.2f, attention (indexer, "
+                                 "selection) %.2f, its output %.2f, router and shared expert %.2f, routed experts "
+                                 "%.2f, combine and head %.2f\n",
+                         T, dprof_ms_[0] / 64, dprof_ms_[1] / 64, dprof_ms_[2] / 64, dprof_ms_[3] / 64,
+                         dprof_ms_[4] / 64, dprof_ms_[5] / 64, dprof_ms_[6] / 64, dprof_ms_[7] / 64);
+            for (double& v : dprof_ms_) v = 0;
+        }
+    }
     return true;
 }
 
@@ -3046,7 +3071,7 @@ bool PlainModel::stage_forward(const int32_t* tokens, int T, int64_t pos, const 
                                bool defer) {
     // XEMAYA_DECODE_PROFILE=1: a direct stage's windows without a graph, their parts timed (dprof)
     static const bool decode_profile = std::getenv("XEMAYA_DECODE_PROFILE") != nullptr;
-    dprof_on_ = decode_profile && direct_ && ds_;
+    dprof_on_ = decode_profile && direct_ && (ds_ || q4_);
     if (!(dprof_on_ || record(T, false, err)) || !settle_window(err) || !stage(tokens, T, pos, err, first())) return false;
     if (hand_in != nullptr) std::memcpy(h_in_, hand_in, (size_t) T * (size_t) hand_w_ * 4);
     pcie_probe_before();

@@ -34,6 +34,7 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -519,7 +520,19 @@ void PlainModel::q4_attention(const Block& b, int64_t a, int T, strata::gpu::Str
                                 eps, rs, pos_iq, cs);
     k::qsa_block_scores(q4_ipool_[(size_t) a], q4_dead_, q4_iq_, step_, T, q4_max_blocks_, qs, q4_scores_, cs);
     k::qsa_block_topk(q4_scores_, step_, T, q4_max_blocks_, q4_cap_, qs, q4_ids_, cs);
-    for (int t = 0; t < T; ++t) {   // the attention over the row's cells (not yet gated)
+    // the attention over each row's cells (not yet gated): the split-K kernel reads them from the pools through the
+    // selection, every row in one launch.  The B60 at 32K cells (2026-12-05): the gather into a copy and the
+    // one-work-group-a-head kernel after it took 0.5 ms a layer, a fifth of the decode.  XEMAYA_QWEN4_ATTEND=gather
+    // runs that pair still (a comparison: the same attention, the sums in another order)
+    static const bool gather = [] {
+        const char* e = std::getenv("XEMAYA_QWEN4_ATTEND");
+        return e != nullptr && std::strcmp(e, "gather") == 0;
+    }();
+    if (!gather) {
+        k::qsa_decode_attn_batch(qcur_, kv_pools((size_t) a), q4_ids_, step_, q4_cap_, qs, attn_scratch_, attn_, T, cs);
+        return;
+    }
+    for (int t = 0; t < T; ++t) {
         const int32_t* st = step_ + (size_t) t * k::kStepCount;
         k::kv_gather_step(k_pool_[(size_t) a], v_pool_[(size_t) a], page_table_, q4_ids_ + (size_t) t * q4_cap_, st,
                           q4_cap_, qs, q4_ks_, q4_vs_, cs);
