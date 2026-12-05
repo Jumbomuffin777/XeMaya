@@ -8,10 +8,12 @@ Status on 2026-12-04: **Qwen 4 runs in XeMaya's plain (runtime-shaped) engine on
 layer.** Correctness has been checked against llama.cpp on one quantization (unsloth UD-Q8_K_XL) with a few prompts.
 That is not yet enough to call the model supported: see "Not verified" below.
 
-On 2026-12-05, on an Arc Pro B60 (UD-IQ4_XS): the prompt runs through batched products at 297-708 tok/s (about
-1.8 times llama.cpp's on the same card at 100K tokens), decode matches llama.cpp's, retrieval is exact at 32K, 64K,
-98K and 127K tokens, and a tool call round trip through `--serve` works. The batched prompt path's output is not
-token-identical to the decode windows' (the cause is not found), and one load faulted the GPU's copy engine.
+On 2026-12-05, on an Arc Pro B60 (UD-IQ4_XS): retrieval is exact at 32K, 64K, 98K and 127K tokens, and a tool
+call round trip through `--serve` works. The batched prompt path's output is not token-identical to the decode
+windows' (the cause is not found), and the GPU's copy engine faulted twice (see below). Measured in the same
+session as llama.cpp b12973 on the same card (see "Decode against llama.cpp"), XeMaya now decodes faster at every
+measured context (1K to 127K tokens), with MTP on and off. Since the selection's attention moved to the split-K
+kernel, decode stays at 59-64 tok/s without drafts and 73-79 tok/s with `--spec 3` up to 127K tokens.
 
 ## How a qwen4exp file is run
 
@@ -140,9 +142,9 @@ gave a correct final answer ("The weather in Lisbon right now is **19°C** with 
 the windows and the batched prompt path. Not checked: streaming tool calls, several tools or calls in one turn,
 long agent sessions.
 
-**Speed against llama.cpp on the same B60.** XeMaya's numbers are measured (greedy, `--spec 0` unless noted);
-llama.cpp's were measured by others with the same file (b12973, SYCL, 262,144-cell slot, 10 expert layers on the
-CPU, q8_0 KV), not in the same session:
+**Speed against llama.cpp on the same B60 (superseded by "Decode against llama.cpp" below).** XeMaya's numbers
+are measured (greedy, `--spec 0` unless noted); llama.cpp's were measured by others with the same file (b12973,
+SYCL, 262,144-cell slot, 10 expert layers on the CPU, q8_0 KV), not in the same session:
 
 | | XeMaya | llama.cpp |
 |---|---|---|
@@ -162,6 +164,76 @@ One load (01:53 UTC, a 34-token prompt, the experts' RAM copy a registered mappi
 short of the arena) stopped with a copy-engine page fault on the B60 (`Engine memory CAT error`, `class=bcs`,
 engine reset); the driver recovered. Every later run used `STRATA_ARENA_HOST_USM=1` (the copy in host USM blocks)
 and none faulted (about 40 runs). Whether the registered mapping causes it is not established.
+
+## Decode against llama.cpp, same session on the B60 (2026-12-05)
+
+Both engines ran back to back on the same B60 with the same file (UD-IQ4_XS) and the same prompts, which are the
+first 1,024, 32,768, 98,304 and 126,976 tokens of one text (XeMaya's own documents, plain text, no chat
+template). Both used a 135,168-cell context, an FP16 cache, every expert in VRAM (llama.cpp `--n-cpu-moe 0`), greedy
+decoding and 256 new tokens a run (llama.cpp `ignore_eos`). Each context has three runs. The first reads the prompt;
+the other two decode only (llama.cpp's prompt cache, XeMaya's prompt checkpoint). The table gives the median of the
+three.
+
+- MTP on means llama.cpp `--spec-type draft-mtp --spec-draft-n-max 3` and XeMaya `--spec 3`.
+- llama.cpp b12973 ran with the SYCL backend, the B60 profile's batch sizes (1,024/256), 12 threads, flash
+  attention, and the PLE table on the CPU.
+- XeMaya ran `--serve`, through its own driver of the engine's protocol, with `STRATA_ARENA_HOST_USM=1`.
+
+Decode (tok/s), median of 3:
+
+| Context | llama.cpp, MTP off | XeMaya, MTP off | llama.cpp, MTP on | XeMaya, MTP on |
+|---|---|---|---|---|
+| 1,024 | 59.9 | **63.8** | 54.9 | **73.4** |
+| 32,768 | 41.7 | **62.4** | 46.2 | **73.7** |
+| 98,304 | 25.5 | **60.4** | 33.8 | **77.8** |
+| 126,976 | 21.9 | **59.7** | 31.2 | **78.6** |
+
+Draft acceptance with MTP on: llama.cpp 36 / 42 / 46 / 50%; XeMaya 51 / 56 / 63 / 65% (1K / 32K / 98K / 127K).
+
+Prefill (tok/s, one run each, MTP off; llama.cpp read only the part of each prompt its cache did not hold, and
+XeMaya did the same at 127K):
+
+| Prompt | llama.cpp | XeMaya |
+|---|---|---|
+| 1,024 tokens | 1,074 | 560 (the first request after the load) |
+| 32,768 tokens | 950 (31,748 read) | 1,021 |
+| 98,304 tokens | 558 (65,540 read) | 918 |
+| 126,976 tokens | 398 (28,676 read) | 746 (28,670 read) |
+
+- **Before this change:** XeMaya at the same settings decoded at 46.9 / 38.2 tok/s at 1K / 32K without drafts and
+  45.1 / 36.4 tok/s with `--spec 3` (`XEMAYA_QWEN4_ATTEND=gather`, the previous kernels). It read the 32K prompt at
+  332 tok/s.
+- **What changed:** the selection's attention (past top_k + ratio - 1 cells, the model's QSA) first copied each
+  row's 2,051 cells into a scratch buffer, then ran a kernel with one work-group a head. That pair now runs as
+  `qsa_decode_attn_batch`, the split-K kernel that reads the cells from the pools through the selection. The decode,
+  the MTP layer and the batched prompt's selection rows all take it.
+- **Profile:** `XEMAYA_DECODE_PROFILE=1` (no graph, the stream waited for at each part) put the attention at
+  11.3 ms of a token at 32K before the change and 1.3 ms after. `=2` splits the mixers and the GDN further.
+
+**Correctness of the change:**
+
+- **Retrieval:** a needle at 50% of 98,264 and of 126,936 tokens (`--spec 3`, 135,168 cells) is answered exactly.
+- **`--serve` tool calls:** the tool call round trip passes with `reasoning_effort` `off` and `high`, using the
+  batched prompt path at 32,768 cells.
+- **MTP identity:** greedy output with `--spec 0` and `--spec 3` is bit-identical over 256 tokens after the 32K
+  prompt, when both read the prompt in chunks of the same size.
+- **Against the previous kernels:** greedy output after the 32K prompt equals the old pair's through step 14 and
+  parts at a near-tie (top-2 gaps 0.14 / 0.15). With the new prompt path it parts at step 2 (gaps 0.16 / 0.05).
+  The new path's first 12 tokens there are llama.cpp's.
+- **Smaller configuration:** with 8 GiB of VRAM, 4 GiB allocations and no XMX (`STRATA_VRAM_LIMIT_MIB=8192
+  STRATA_MAX_ALLOC_MIB=4096 STRATA_NO_XMX=1`, 8,192 cells, a 4,096-token prompt), the 32 greedy tokens are the
+  full configuration's.
+
+**Not settled:**
+
+- The prompt's chunk size changes the output: 1,024 against 2,048-token chunks put the first-step logits up to 1.6
+  apart. The engine picks the chunk size from free VRAM, which is smaller with the MTP layer loaded.
+- At 135,168 cells with the MTP layer, 9,881 of 10,496 experts fit in VRAM. The rest are read from RAM.
+
+**Copy engine:** a second fault came at 03:41 UTC with `STRATA_ARENA_HOST_USM=1`. The engine was sent SIGTERM
+while it read a 98K prompt, and the copy engine faulted on a host address (`EngineClass 3 bcs`, engine reset); the
+driver recovered. About 20 other starts with the variable set did not fault while they were left to finish. The host
+USM copy therefore does not rule the fault out, and the variable stays an opt-in.
 
 ## Not verified, or not done
 

@@ -541,9 +541,10 @@ void PlainModel::q4_attention(const Block& b, int64_t a, int T, strata::gpu::Str
     k::qsa_block_scores(q4_ipool_[(size_t) a], q4_dead_, q4_iq_, step_, T, q4_max_blocks_, qs, q4_scores_, cs);
     k::qsa_block_topk(q4_scores_, step_, T, q4_max_blocks_, q4_cap_, qs, q4_ids_, cs);
     // the attention over each row's cells (not yet gated): the split-K kernel reads them from the pools through the
-    // selection, every row in one launch.  The B60 at 32K cells (2026-12-05): the gather into a copy and the
-    // one-work-group-a-head kernel after it took 0.5 ms a layer, a fifth of the decode.  XEMAYA_QWEN4_ATTEND=gather
-    // runs that pair still (a comparison: the same attention, the sums in another order)
+    // selection, every row in one launch.  The B60 at a 32K prompt (2026-12-05, XEMAYA_DECODE_PROFILE): the gather
+    // into a copy and the one-work-group-a-head kernel after it took 11.3 ms of a token over the 10 attention
+    // blocks, this kernel 1.3 ms.  XEMAYA_QWEN4_ATTEND=gather runs that pair still (a comparison: the same
+    // attention, the sums in another order)
     if (!q4_attend_gather()) {
         k::qsa_decode_attn_batch(qcur_, kv_pools((size_t) a), q4_ids_, step_, q4_cap_, qs, attn_scratch_, attn_, T, cs);
         return;
