@@ -16,7 +16,7 @@ This is the guide to the release folder `xemaya-<version>-linux-x86_64.tar.xz`. 
 | System | Linux with glibc 2.38 or later (Ubuntu 24.04 and later, Fedora 40 and later) |
 | GPU runtime | Intel's compute runtime with Level Zero. Ubuntu: `sudo apt install intel-opencl-icd libze-intel-gpu1 libze1`. Fedora: `sudo dnf install intel-compute-runtime oneapi-level-zero`. Your user must be in the `render` group. |
 | Python | 3.10 or later, with `venv` (Ubuntu: `python3-venv`) |
-| A model | A GGUF of one of the three supported families (Qwen3.8-Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash): see the [model table](README.md#models) |
+| A model | A GGUF of one of the supported families (Qwen3.8-Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash; Qwen 4 is experimental): see the [model table](README.md#models) |
 
 Intel's SYCL and oneMKL run-time libraries (oneAPI 2026.2) are needed too and are **not** in the folder: `./xemaya.sh setup`
 installs them from PyPI into the folder's own `.venv` (Intel's `dpcpp-cpp-rt` and `onemkl-sycl-blas` wheels, under
@@ -57,13 +57,17 @@ folder and that directory: removing both removes XeMaya.
 
 ## Known limitations
 
-- **Alpha.** Reference agreement is recorded for specific files, prompts and GPUs only ([README](README.md#status),
+- **Beta.** Reference agreement is recorded for specific files, prompts and GPUs only ([README](README.md#status),
   [STATUS](xemaya/STATUS.md)). Expect rough edges; report them with the file, the settings and the hardware.
 - **What this binary was checked on.** The release build passed the host tests and the kernels' parity tests on the
   OpenCL CPU device, and a clean install in a container. On GPUs, each published build runs DeepSeek-V4.1-Flash
   Coder IQ2_XXS on Arc Pro B70 + B65 + B60 against the llama.cpp reference before it is published; the result is in
   that release's notes. GLM-5.3 and Qwen3.8 were not run with the release build: their results in the README were
   measured with development builds of earlier commits, with the same compiler.
+- **Qwen 4 and Inkling are experimental in this release.** Qwen 4 runs in the plain engine, and its numbers come from
+  development builds on an Arc Pro B65 and B60 with two quantisations; the server still lists the family as
+  unsupported in its catalog. Inkling runs in upstream Strata's engine built by `tools/xemaya/build_inkling.sh`, not
+  through the server. See [Qwen 4](xemaya/QWEN4.md) and [Inkling](xemaya/INKLING.md).
 - **MiniMax-M3.1-Flash is not in this release.** Its code is in the source and it is held back: slow, and one
   development run ended in a GPU engine reset whose cause is not known.
 - A GPU that shares its link with other devices can be starved by long expert streaming; watch `journalctl -k` on the

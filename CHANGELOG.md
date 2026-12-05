@@ -4,6 +4,55 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 -->
 # Changelog
 
+## 0.2.0 — 2026-12-05
+
+Adds **Qwen 4** (Qwen4-35B-A3B, in the plain engine) and **Inkling** (upstream Strata's engine, built for Arc), both
+experimental; the rest of the release is fixes and two speed-ups for Qwen 4. Still **Linux and Intel Arc GPUs**. What
+was not checked is in the release notes (`xemaya/RELEASE-0.2.0.md`).
+
+### Added
+
+- **Qwen 4 (`qwen4exp`, 2048 wide, 40 layers, 256 experts) runs in the plain engine**: hyper-connections, the fused
+  projections, the PLE (Engram) table at layer 1, the QSA attention with its top-512 block selection, and the MTP layer
+  for `--spec N`. Checked on an Arc Pro B65 (UD-Q8_K_XL) against llama.cpp 74e7f4465 and on an Arc Pro B60
+  (UD-IQ4_XS) for retrieval up to 127K tokens and tool calls through `--serve`. Its chat template's `reasoning_effort`
+  levels are mapped per request. See `xemaya/QWEN4.md`.
+- **Inkling 2 Mini (and its GGUF) runs in upstream Strata's engine** (v0.2.25, with #7153's prompt checkpoints),
+  built by `tools/xemaya/build_inkling.sh` as `xemaya-inkling`. The server does not start it yet. See `xemaya/INKLING.md`.
+- `--engram auto|ram|lock|mmap` places the Engram table in host memory; `--ple` and `--shard` attach a table published
+  separately from its model.
+
+### Faster
+
+- **Qwen 4's selected attention** (past top_k + ratio - 1 cells) runs as one split-K kernel (`qsa_decode_attn_batch`)
+  instead of a copy and a one-work-group-per-head kernel: decode on the B60 at 32K 38.2 -> 62.4 tok/s without drafts
+  and 36.4 -> 73.7 with `--spec 3`; the attention's share of a 32K token 11.3 -> 1.3 ms.
+- **Qwen 4's prompt in chunks of batched products** (`plain_prompt_qwen4.cpp`; `--prompt-chunk 0` keeps the decode
+  windows): 32,728 tokens read at 309.5 tok/s on the B60 (`xemaya/QWEN4.md`).
+
+### Fixed
+
+- **Special tokens** (CONTROL and USER_DEFINED) are their text, not the byte-level table's mapping: a DeepSeek-V4.1
+  reply containing `<｜DSML｜...>` raised `KeyError` and failed with a 400, DSML tool calls included (#2).
+- **DeepSeek-V4.1 IQ1_M files** whose down projection is IQ1_S load: the GPU expert dispatch takes IQ1_S (#3).
+- **`--spec N` on a model without an MTP layer** (DeepSeek-V4.1, MiniMax-M3) is refused with the reason, before the
+  load where possible (#5). The refusal names what the engine does instead.
+- **Adaptive tier copies** go through the copy stream only from registered memory; other blobs take the pinned staging
+  path (#4, hardening; the copy-engine fault's cause is not established).
+- **Inkling on Battlemage** (B65): upstream's SYCL backend gave wrong logits (mean KL 15.5); three joint_matrix (XMX)
+  paths are off on Battlemage unless `XEMAYA_INK_XMX=1`. A 2048-token prompt reads at 152 tok/s instead of 678 with the
+  wrong kernels; decode is unchanged.
+
+### Known change
+
+- Qwen 4's batched prompt is not token-identical to the decode windows' prompt (mean KL 2.9e-3 to 3.2e-2 on five chat prompts;
+  the cause is not found). `--prompt-chunk 0` gives the windows.
+
+eCopyrightText: 2026 the XeMaya contributors
+SPDX-License-Identifier: LGPL-3.0-or-later
+-->
+# Changelog
+
 ## 0.1.0-beta.1 — 2026-11-12
 
 The first beta, still **Linux and Intel Arc GPUs**. Since the alphas the three model families have each been run
