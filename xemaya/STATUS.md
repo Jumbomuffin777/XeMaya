@@ -11,17 +11,17 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
-## 2026-12-05: Qwen 4 on an Arc Pro B60: the batched prompt, retrieval to 98K, tool calls through `--serve`
+## 2026-12-05: Qwen 4 on an Arc Pro B60: the batched prompt, retrieval to 127K, tool calls through `--serve`
 
 - **Fixed:** the batched prompt path ran the QSA selection on rows whose context is still at most top_k + ratio - 1
   cells; there it did not give the windows' logits (4.2 apart on a 42-token prompt's first step). Those rows take the
   dense attention now, which is the model's there.
 - **Measured (UD-IQ4_XS, B60):** prompt 708 tok/s at 512 tokens, 324.5 at 8K, 309.5 at 32K, 301.3 at 64K, 296.7 at
-  98K; decode 52.7 tok/s short, 35.9-37.2 after 8K-98K. Retrieval exact at 32K, 64K and 98K tokens (depth 50%).
+  98K, 293.8 at 127K; decode 52.7 tok/s short, 35.9-37.2 after 8K-98K. Retrieval exact at 32K, 64K (depths 50% and 90%), 98K and 127K tokens.
   Tool call round trip through `--serve` (OpenAI endpoint, efforts `off` and `high`): valid call, correct answer.
 - **Open:** the batched path is not token-identical to the windows (five chat prompts part at steps 0 to 122, KL
   3e-3 to 3e-2; FP16 products do not close it); one load faulted the B60's copy engine with the registered RAM
-  arena (none in about 40 runs with `STRATA_ARENA_HOST_USM=1`); contexts past 106,496 cells, `--kv int8` with the
+  arena (none in about 40 runs with `STRATA_ARENA_HOST_USM=1`); contexts past 135,168 cells, `--kv int8` with the
   selection, multi-GPU, vision, the free mode and Windows not run. Details: [QWEN4.md](QWEN4.md).
 
 ## 2026-12-04: Inkling 2 Mini on an Arc Pro B65 (upstream Strata's engine), IQ1_S on the GPU

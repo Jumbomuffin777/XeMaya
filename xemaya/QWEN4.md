@@ -9,8 +9,8 @@ layer.** Correctness has been checked against llama.cpp on one quantization (uns
 That is not yet enough to call the model supported: see "Not verified" below.
 
 On 2026-12-05, on an Arc Pro B60 (UD-IQ4_XS): the prompt runs through batched products at 297-708 tok/s (about
-1.8 times llama.cpp's on the same card at 100K tokens), decode matches llama.cpp's, retrieval is exact at 32K, 64K
-and 98K tokens, and a tool call round trip through `--serve` works. The batched prompt path's output is not
+1.8 times llama.cpp's on the same card at 100K tokens), decode matches llama.cpp's, retrieval is exact at 32K, 64K,
+98K and 127K tokens, and a tool call round trip through `--serve` works. The batched prompt path's output is not
 token-identical to the decode windows' (the cause is not found), and one load faulted the GPU's copy engine.
 
 ## How a qwen4exp file is run
@@ -129,7 +129,9 @@ Which path is nearer llama.cpp on these prompts was not measured.
 |---|---|---|---|---|---|
 | 32,728 tokens | 40,960 | 50% | exact | 309.5 tok/s (105.8 s) | 36.6 tok/s |
 | 65,496 tokens | 73,728 | 50% | exact | 301.3 tok/s (217.4 s) | 37.2 tok/s |
+| 65,496 tokens | 73,728 | 90% | exact | 306.2 tok/s (213.9 s) | 37.0 tok/s |
 | 98,264 tokens | 106,496 | 50% | exact | 296.7 tok/s (331.2 s) | 35.9 tok/s |
+| 126,936 tokens | 135,168 | 50% | exact | 293.8 tok/s (432.0 s) | 36.3 tok/s |
 
 **`--serve`, tool calls:** the OpenAI-compatible endpoint (`serve.server --engine strata`, `--max-context 32768`)
 with one tool (`get_weather`), `temperature` 0, `reasoning_effort` `off` and `high`: each request returned
@@ -149,12 +151,12 @@ CPU, q8_0 KV), not in the same session:
 | Prompt, 512 / 1,634 tokens | 708 / 499 tok/s | 182 tok/s at 2K |
 | Prompt, 8,192 tokens | 324.5 tok/s | - |
 | Prompt, 32,728 tokens | 309.5 tok/s | - |
-| Prompt, 65,496 / 98,264 tokens | 301.3 / 296.7 tok/s | 167 tok/s at 107K |
+| Prompt, 65,496 / 98,264 / 126,936 tokens | 301.3 / 296.7 / 293.8 tok/s | 167 tok/s at 107K |
 | Prompt at 160K / 214K tokens | not run | about 157 / 146 tok/s |
 
 What this does not show: llama.cpp holds a 262,144-cell slot on the B60 with a q8_0 cache and 10 expert layers on
 the CPU; XeMaya keeps every expert in VRAM and an FP16 cache (`--kv int8` is off with the selection), and was run up
-to 106,496 cells here. The 3,360-token B65 comparison is still the only one against llama.cpp's log-probs.
+to 135,168 cells here (17.2 GiB free before the expert tier at that size). The 3,360-token B65 comparison is still the only one against llama.cpp's log-probs.
 
 One load (01:53 UTC, a 34-token prompt, the experts' RAM copy a registered mapping, the host's free 2 MiB blocks
 short of the arena) stopped with a copy-engine page fault on the B60 (`Engine memory CAT error`, `class=bcs`,
