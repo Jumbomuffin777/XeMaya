@@ -8,6 +8,11 @@ Status on 2026-12-04: **Qwen 4 runs in XeMaya's plain (runtime-shaped) engine on
 layer.** Correctness has been checked against llama.cpp on one quantization (unsloth UD-Q8_K_XL) with a few prompts.
 That is not yet enough to call the model supported: see "Not verified" below.
 
+On 2026-12-05, on an Arc Pro B60 (UD-IQ4_XS): the prompt runs through batched products at 297-708 tok/s (about
+1.8 times llama.cpp's on the same card at 100K tokens), decode matches llama.cpp's, retrieval is exact at 32K, 64K
+and 98K tokens, and a tool call round trip through `--serve` works. The batched prompt path's output is not
+token-identical to the decode windows' (the cause is not found), and one load faulted the GPU's copy engine.
+
 ## How a qwen4exp file is run
 
 Qwen 4 and Qwen3.8-Flash-Next share the architecture name `qwen4exp`. A file whose shape is the one the native engine
@@ -94,14 +99,76 @@ backend reads a prompt at 182 tok/s at 2K tokens, 167 at 107K and 146 at 214K, a
 and 36-38 tok/s at long context. (Its aborts during MTP drafting were seen on another configuration, a Q8 file on two
 other Arc cards, not on the B60.)
 
+## The batched prompt path on the B60 (2026-12-05), UD-IQ4_XS
+
+The prompt now runs in chunks of batched products (`plain_prompt_qwen4.cpp`; `--prompt-chunk 0` still selects the
+decode windows). Rows whose own context is at most top_k + ratio - 1 cells take the dense attention, which is the
+model's there: the batched selection over those rows gave first-step log-probs up to 4.2 away from the windows' on
+a 42-token chat prompt (why is not established).
+
+**Not token-identical to the windows.** Five fixed chat prompts (34 to 1,634 tokens, effort off), greedy, 128 new
+tokens, `--max-context 4096`, batched against `--prompt-chunk 0`:
+
+| Prompt | Tokens | Top-1 equal through step | KL mean while equal |
+|---|---|---|---|
+| Why the sky is blue | 34 | parts at step 0 (windows 0.78 apart, batched 0.03) | - |
+| Fibonacci function | 42 | 25 | 1.3e-2 |
+| Train arrival | 58 | 122 | 2.9e-3 |
+| Planets list | 45 | 34 | 3.2e-2 |
+| Summary of 1,600 tokens | 1,634 | 6 | 2.0e-2 |
+| 8,192 tokens of text, `--max-context 16384` | 8,192 | 15 (a near-tie, 0.002 apart) | 1.9e-2 |
+
+Every output is coherent and answers the prompt. The windows are deterministic (two runs, logits bit-identical).
+Every product in FP16 instead of int8 activations (`STRATA_PLAIN_DENSE_MMQ=0 STRATA_PLAIN_MMQ=0`) does not close the
+gap (KL 2.6e-2 and 5.4e-2 on two of the prompts), so its source is not only the int8 activations; it is not found.
+Which path is nearer llama.cpp on these prompts was not measured.
+
+**Long-context retrieval** (a fact at a depth of a long document, the question after it, effort off, `--spec 0`):
+
+| Prompt | Context | Depth | Answer | Prompt speed | Decode after |
+|---|---|---|---|---|---|
+| 32,728 tokens | 40,960 | 50% | exact | 309.5 tok/s (105.8 s) | 36.6 tok/s |
+| 65,496 tokens | 73,728 | 50% | exact | 301.3 tok/s (217.4 s) | 37.2 tok/s |
+| 98,264 tokens | 106,496 | 50% | exact | 296.7 tok/s (331.2 s) | 35.9 tok/s |
+
+**`--serve`, tool calls:** the OpenAI-compatible endpoint (`serve.server --engine strata`, `--max-context 32768`)
+with one tool (`get_weather`), `temperature` 0, `reasoning_effort` `off` and `high`: each request returned
+`finish_reason: tool_calls` with a valid call (`{"city":"Lisbon","unit":"celsius"}`); the tool's result sent back
+gave a correct final answer ("The weather in Lisbon right now is **19°C** with clear skies."). Passed through both
+the windows and the batched prompt path. Not checked: streaming tool calls, several tools or calls in one turn,
+long agent sessions.
+
+**Speed against llama.cpp on the same B60.** XeMaya's numbers are measured (greedy, `--spec 0` unless noted);
+llama.cpp's were measured by others with the same file (b12973, SYCL, 262,144-cell slot, 10 expert layers on the
+CPU, q8_0 KV), not in the same session:
+
+| | XeMaya | llama.cpp |
+|---|---|---|
+| Decode, short context | 52.7 tok/s (53.9 with `--spec 3`) | about 47 tok/s |
+| Decode after 8K / 32K | 37.0 / 36.6 tok/s | 36-38 tok/s (long context) |
+| Prompt, 512 / 1,634 tokens | 708 / 499 tok/s | 182 tok/s at 2K |
+| Prompt, 8,192 tokens | 324.5 tok/s | - |
+| Prompt, 32,728 tokens | 309.5 tok/s | - |
+| Prompt, 65,496 / 98,264 tokens | 301.3 / 296.7 tok/s | 167 tok/s at 107K |
+| Prompt at 160K / 214K tokens | not run | about 157 / 146 tok/s |
+
+What this does not show: llama.cpp holds a 262,144-cell slot on the B60 with a q8_0 cache and 10 expert layers on
+the CPU; XeMaya keeps every expert in VRAM and an FP16 cache (`--kv int8` is off with the selection), and was run up
+to 106,496 cells here. The 3,360-token B65 comparison is still the only one against llama.cpp's log-probs.
+
+One load (01:53 UTC, a 34-token prompt, the experts' RAM copy a registered mapping, the host's free 2 MiB blocks
+short of the arena) stopped with a copy-engine page fault on the B60 (`Engine memory CAT error`, `class=bcs`,
+engine reset); the driver recovered. Every later run used `STRATA_ARENA_HOST_USM=1` (the copy in host USM blocks)
+and none faulted (about 40 runs). Whether the registered mapping causes it is not established.
+
 ## Not verified, or not done
 
 - Other quantizations (only UD-Q8_K_XL has run), and the separate `mtp-*.gguf`.
-- Contexts past 3,360 tokens. The 1M context, and whether the indexer's chosen blocks equal llama.cpp's (only the
+- Contexts past those above. The 1M context, and whether the indexer's chosen blocks equal llama.cpp's (only the
   output was compared).
-- Prompts through the batched products: Qwen 4's prompt runs in decode windows (`--prompt-chunk` is forced to 0),
-  so long prompts are slow.
-- Splitting the model across GPUs, `--serve`, vision (`mmproj`), and layers with `expert_count` 0 (none in this file).
+- Output identity between the batched prompt path and the windows (see above), and a llama.cpp comparison of either
+  past the B65's short prompts.
+- Splitting the model across GPUs, vision (`mmproj`), and layers with `expert_count` 0 (none in this file).
 - The OpenCL CPU device (a development aid) gave different log-probs from both llama.cpp and the GPU. Not
   investigated.
 - `--kv int8` is turned off when the selection runs (its kernels read an FP16 cache).
