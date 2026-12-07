@@ -4,6 +4,37 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 -->
 # Changelog
 
+## 0.3.0 — 2026-12-07
+
+Qwen 4 (Qwen4-35B-A3B) now runs with **a 1M-token context on a 32 GB card**, reads **pictures**, and has a recorded
+recipe for each of three Arc Pro cards. It is still experimental; still **Linux and Intel Arc GPUs**. What was
+not checked is in the release notes (`xemaya/RELEASE-0.3.0.md`).
+
+### Added
+
+- **Qwen 4 with an int8 K/V cache and the QSA selection** (`--kv int8`): the selection's split-K kernel and the dense
+  rows' kernel read int8 pools, so a 1,048,576-cell context fits on a 32 GB Arc Pro B70 or B65 with every expert in
+  VRAM, and 524,288 cells on a 24 GB B60. Only the gather comparison (`XEMAYA_QWEN4_ATTEND=gather`) still needs FP16.
+- **Qwen 4 pictures** (`--vision` on `qwen4exp`): a file whose rotation is imrope sections 11/11/10/0 over 64 dims is
+  read as Qwen 4; picture cells hash as `<|image_pad|>` (the file's `ple.image_token_id`) in the n-gram table. The
+  picture reader is the model's `mmproj` through `strata-vision` (llama.cpp b12973's encoder, on the CPU).
+- **`--api-key-file`** (and `api_key_file` in a server config): the key read from a file, llama.cpp's form, so it
+  stays out of the process list.
+- **Checked file:** SC117's Qwen4-35B-A3B-abliterated GSQ-RCO IQ3_XXS (mixed IQ2_XXS / IQ2_XS / IQ3_XXS / IQ3_S /
+  IQ2_S / IQ1_M experts, a Q4_K MTP block) with the separately published BF16 n-gram table, which several processes
+  map read-only.
+
+### Faster
+
+- Measured with the batched prompt (the default): an 18,944-token prompt reads at 888 to 1,189 tok/s on the three
+  cards, against 174 tok/s for llama.cpp b12973's Vulkan backend with the same files. The slow prompts seen in testing
+  came from `--prompt-chunk 0` (the decode windows).
+- `--spec 2` (one MTP draft) decodes faster than `--spec 3` or `--spec 4` on this file.
+
+### Known
+
+- `qwen4exp` takes `--kv fp16` or `--kv int8` only; `--suffix-draft` is not available for it.
+
 ## 0.2.0 — 2026-12-05
 
 Adds **Qwen 4** (Qwen4-35B-A3B, in the plain engine) and **Inkling** (upstream Strata's engine, built for Arc), both
@@ -47,11 +78,6 @@ was not checked is in the release notes (`xemaya/RELEASE-0.2.0.md`).
 
 - Qwen 4's batched prompt is not token-identical to the decode windows' prompt (mean KL 2.9e-3 to 3.2e-2 on five chat prompts;
   the cause is not found). `--prompt-chunk 0` gives the windows.
-
-eCopyrightText: 2026 the XeMaya contributors
-SPDX-License-Identifier: LGPL-3.0-or-later
--->
-# Changelog
 
 ## 0.1.0-beta.1 — 2026-11-12
 

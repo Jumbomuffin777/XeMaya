@@ -15,6 +15,39 @@ session as llama.cpp b12973 on the same card (see "Decode against llama.cpp"), X
 measured context (1K to 127K tokens), with MTP on and off. Since the selection's attention moved to the split-K
 kernel, decode stays at 59-64 tok/s without drafts and 73-79 tok/s with `--spec 3` up to 127K tokens.
 
+On 2026-12-07 (0.3.0): an int8 K/V cache with the selection gives 1M cells on a 32 GB card, `--vision` reads pictures,
+and the abliterated GSQ-RCO IQ3_XXS file has a recipe for each of the B70, B65 and B60 (next section).
+
+## The 0.3.0 recipes: abliterated GSQ-RCO IQ3_XXS on the B70, B65 and B60 (2026-12-07)
+
+The file is SC117's Qwen4-35B-A3B-abliterated GSQ-RCO IQ3_XXS (two shards): experts in IQ2_XXS, IQ2_XS, IQ3_XXS,
+IQ3_S, IQ2_S and IQ1_M, the MTP block in Q4_K. The n-gram (Engram) table is ISTA-DASLab's BF16 table, attached with
+`--ple` and mapped read-only, so the three processes on one host share it. Pictures: the model's BF16 `mmproj` read by
+`strata-vision` (llama.cpp b12973's encoder) on the CPU with 8 threads.
+
+```
+strata --serve --native Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf \
+  --ple Qwen4-35B-A3B-ngram-BF16.gguf --max-context <cells> --kv int8 --spec 2 --vision
+```
+
+| Card (VRAM) | `--max-context` | Experts in VRAM (engine log) | Decode tok/s | Prefill tok/s, 18,944 tokens |
+| --- | ---: | --- | ---: | ---: |
+| B65 (32 GB) | 1,048,576 | 10,496 of 10,496 (11.70 GiB) | 73.0–84.9, mean 77.3; 99.4 on a short request | 1,189 (with `--spec 3`) |
+| B60 (24 GB) | 524,288 | 10,250–10,373 (250–253 a layer) | 71.8–81.2, mean 75.8 | 963 |
+| B70 (32 GB) | 1,048,576 | 10,496 of 10,496 (11.70 GiB) | 54.5–90.6, mean 67.0 | 888 |
+| llama.cpp b12973 Vulkan, same files | | | 17.7–21.8 | 174 |
+
+- **Conditions:** live services, not a controlled benchmark. Greedy, `reasoning_effort` low, 400-token answers to three
+  prompts; speeds from the server's `timings`. The B70 was serving another client during its runs. Text and picture
+  probes at `reasoning_effort` xhigh answered correctly on all three cards. Decode is at short contexts; a filled 1M
+  context was not measured.
+- **The prompt:** the slow prompt reading seen before came from `--prompt-chunk 0` (the decode windows). The default
+  batched path is the one above.
+- **Drafts:** `--spec 2` (one MTP draft) decoded faster than `--spec 3` and `--spec 4` on this file.
+- **K/V:** `qwen4exp` takes `--kv fp16` or `--kv int8`; the selection's split-K kernel and the dense rows' kernel read
+  int8 since 1b070f23b. Only `XEMAYA_QWEN4_ATTEND=gather` needs FP16 and turns `--kv int8` off.
+- **Not available:** `--suffix-draft` on `qwen4exp`.
+
 ## How a qwen4exp file is run
 
 Qwen 4 and Qwen3.8-Flash-Next share the architecture name `qwen4exp`. A file whose shape is the one the native engine
@@ -237,15 +270,18 @@ USM copy therefore does not rule the fault out, and the variable stays an opt-in
 
 ## Not verified, or not done
 
-- Other quantizations (only UD-Q8_K_XL has run), and the separate `mtp-*.gguf`.
-- Contexts past those above. The 1M context, and whether the indexer's chosen blocks equal llama.cpp's (only the
+- Comparison with llama.cpp of quantizations other than UD-Q8_K_XL (UD-IQ4_XS and the abliterated GSQ-RCO IQ3_XXS
+  have run, without it), and the separate `mtp-*.gguf`.
+- Contexts past those above filled with text: the 1M context is allocated and served on the B65 and B70, but
+  neither speed nor retrieval was measured with it full. Whether the indexer's chosen blocks equal llama.cpp's (only the
   output was compared).
 - Output identity between the batched prompt path and the windows (see above), and a llama.cpp comparison of either
   past the B65's short prompts.
-- Splitting the model across GPUs, vision (`mmproj`), and layers with `expert_count` 0 (none in this file).
+- Splitting the model across GPUs, and layers with `expert_count` 0 (none in this file). Pictures (`mmproj`) were
+  probed on the 0.3.0 file only.
 - The OpenCL CPU device (a development aid) gave different log-probs from both llama.cpp and the GPU. Not
   investigated.
-- `--kv int8` is turned off when the selection runs (its kernels read an FP16 cache).
+- (Fixed in 0.3.0) `--kv int8` was turned off when the selection ran; now only the gather comparison needs FP16.
 
 ## Server side (checked without the model running)
 
