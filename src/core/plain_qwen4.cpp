@@ -118,8 +118,11 @@ bool PlainModel::q4_check(std::string& err) {
             q4_pos_extra_ = s.idx_n_head + 1;   // stage: the indexer heads' positions, each row's block's first cell
         }
     }
-    if (opt_.kv_int8 && q4_sel_) {
-        std::fprintf(stderr, "strata plain: Qwen 4: the selection reads an FP16 cache: --kv int8 is off\n");
+    // XeMaya 0.2.1: the selection's split-K kernel (qsa_decode_attn_batch) and the dense rows' (qsa_dense_attn_batch)
+    // read an int8 cache as well, which is what 1,048,576 cells need on a 32 GB card (FP16: about 24 GiB of K/V for
+    // the 10 attention blocks and the MTP layer; int8 about half).  Only the gather comparison reads FP16 alone.
+    if (opt_.kv_int8 && q4_sel_ && q4_attend_gather()) {
+        std::fprintf(stderr, "strata plain: Qwen 4: XEMAYA_QWEN4_ATTEND=gather reads an FP16 cache: --kv int8 is off\n");
         opt_.kv_int8 = false;
     }
     return true;
