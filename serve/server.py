@@ -8326,6 +8326,19 @@ def key_list(value) -> list[str]:
     return [k.strip() for k in str(value).split(",") if k.strip()]
 
 
+def keys_from_file(path) -> list[str]:
+    """--api-key-file: llama.cpp's form, one key a line; blank lines are skipped, spaces and CR around a key dropped
+    (a file written on Windows).  A file that holds no key raises ValueError: it never means "no key"."""
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except OSError as e:
+        raise ValueError(f"cannot read the API key file {path}: {e.strerror or e}") from e
+    keys = [line.strip() for line in text.splitlines() if line.strip()]
+    if not keys:
+        raise ValueError(f"the API key file {path} holds no key")
+    return keys
+
+
 def explicit_no_key(value) -> bool:
     """The owner chose to serve without a key: "api_key": "none" in the config, STRATA_API_KEY=none or --api-key none
     (or --no-api-key, handled by the caller).  Never a key called "none"."""
@@ -8884,6 +8897,9 @@ def main() -> int:
     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
+    ap.add_argument("--api-key-file", default="",
+                    help="read the keys /v1/* accepts from this file, one a line (llama.cpp's --api-key-file); "
+                         "with --api-key both are accepted; also \"api_key_file\" in the config")
     ap.add_argument("--no-api-key", action="store_true",
                     help="serve on the network without an API key on purpose (anyone who can reach the port can use "
                          "the model; also \"api_key\": \"none\" in the config): no warning about an empty key")
@@ -9133,6 +9149,14 @@ def main() -> int:
     no_key_chosen = a.no_api_key or explicit_no_key(raw_key)    # upstream 2f361a375: no key on purpose
     if explicit_no_key(raw_key):
         raw_key = ""
+    key_file = a.api_key_file or cfg.get("api_key_file", "")
+    if key_file:
+        try:
+            raw_key = key_list(raw_key) + [k for k in keys_from_file(key_file) if k not in key_list(raw_key)]
+        except ValueError as e:
+            print(f"[strata] {e}", file=sys.stderr)
+            return 2
+        no_key_chosen = False
     try:
         svc.api_key = api_key_of(raw_key)
     except ValueError as e:

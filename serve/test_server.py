@@ -1167,6 +1167,62 @@ class ConfigApiKey(unittest.TestCase):
         self.assertNotIn("is empty", err)
 
 
+class ApiKeyFile(unittest.TestCase):
+    """XeMaya 0.2.1: --api-key-file / "api_key_file" (llama.cpp's form: one key a line)."""
+
+    def run_main(self, cfg, extra=()):
+        import serve.server as S
+        seen = {}
+
+        def fake_serve(svc, host=None, port=None):
+            seen["key"] = svc.api_key
+            raise _Reached
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ), \
+                mock.patch.object(S, "serve", fake_serve), mock.patch.object(sys, "stderr", new=err):
+            os.environ.pop("STRATA_API_KEY", None)
+            kf = Path(d) / "keys.txt"
+            kf.write_bytes(cfg.pop("_file", "").encode())
+            if cfg.get("api_key_file") == "@":
+                cfg["api_key_file"] = str(kf)
+            p = Path(d) / "cfg.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            argv = ["server.py", "--engine", "mock", "--port", "0", "--config", str(p)]
+            argv += [str(kf) if x == "@" else x for x in extra]
+            with mock.patch.object(sys, "argv", argv):
+                try:
+                    code = S.main()
+                except _Reached:
+                    code = 0
+        return code, seen.get("key"), err.getvalue()
+
+    def test_one_key_a_line(self):
+        code, key, _ = self.run_main({"_file": "k1\r\n\n  k2  \n"}, ["--api-key-file", "@"])
+        self.assertEqual(code, 0)
+        self.assertEqual(key, ["k1", "k2"])
+        self.assertTrue(key_matches("k2", key))
+        self.assertFalse(key_matches("k3", key))
+
+    def test_with_api_key_both_count(self):
+        code, key, _ = self.run_main({"_file": "k1\nk2\n"}, ["--api-key", "k0,k1", "--api-key-file", "@"])
+        self.assertEqual((code, key), (0, ["k0", "k1", "k2"]))
+
+    def test_config_form(self):
+        code, key, _ = self.run_main({"_file": "only\n", "api_key_file": "@"})
+        self.assertEqual((code, key), (0, ["only"]))
+
+    def test_an_empty_file_stops(self):
+        code, key, err = self.run_main({"_file": "\n \n"}, ["--api-key-file", "@"])
+        self.assertEqual((code, key), (2, None))
+        self.assertIn("holds no key", err)
+
+    def test_a_missing_file_stops(self):
+        code, key, err = self.run_main({}, ["--api-key-file", "/nonexistent/keys.txt"])
+        self.assertEqual((code, key), (2, None))
+        self.assertIn("cannot read the API key file", err)
+
+
 class ApiKeyForms(unittest.TestCase):
     """#725: a key no client could send (spaces or a line end around it), and a key outside ASCII."""
 

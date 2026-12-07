@@ -11,6 +11,7 @@
 // floats a row.  The report goes to stderr.
 #include "strata/program/plain_generate.hpp"
 #include "strata/program/option_scope.hpp"
+#include "strata/program/vision_rule.hpp"
 #include "strata/program/done_line.hpp"
 #include "strata/program/shared_options.hpp"
 
@@ -115,6 +116,22 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
         return {};   // an unreadable file has no stop ids to add; loading it reports why
     }
     return ids;
+}
+
+// XeMaya: --vision's rule (vision_rule.hpp) from the file's rotation
+bool vision_arch_ok(const std::string& arch, const std::string& path) {
+    std::vector<uint32_t> sections;
+    uint32_t dims = 0;
+    try {
+        const GgufModel m = GgufModel::open(path);
+        if (const MetaValue* v = m.meta().get(arch + ".rope.dimension_sections"); v != nullptr)
+            for (const MetaValue& x : v->items) sections.push_back((uint32_t) x.u);
+        if (const MetaValue* v = m.meta().get(arch + ".rope.dimension_count"); v != nullptr && v->is_num())
+            dims = (uint32_t) v->u;
+    } catch (const std::exception&) {
+        return false;
+    }
+    return strata::program::vision_rule_ok(arch, sections, dims);
 }
 
 // The id of the token spelled `text` in the GGUF's vocabulary, -1 when it has none
@@ -891,7 +908,7 @@ static void plain_usage(const std::string& arch) {
                  "  --spec-follow PATH   benchmarks: emit this continuation (token ids) instead of the picks and\n"
                  "                       accept the drafts that match it, so settings compare on the same text\n"
                  "  --serve              stay resident and take requests on stdin (server.py's protocol)\n"
-                 "  --vision             --serve takes pictures too (GENI; qwen35 and qwen35moe, the rows from strata-vision)\n"
+                 "  --vision             --serve takes pictures too (GENI; qwen35, qwen35moe and qwen4exp, the rows from strata-vision)\n"
                  "  --gpu PCI            the GPU (its PCI address)\n"
                  "  --layer-split K[,K2..]|auto  the blocks across the GPUs: the first runs the blocks before K, the\n"
                  "                       next those from K on, ..; auto: in proportion to each GPU's free memory\n"
@@ -1138,8 +1155,12 @@ int plain_main(int argc, char** argv) {
 
     if (sp.greedy) sp.temperature = 0.0f;
     if (stop_eos && eos.empty()) eos = eos_tokens(gguf);
-    if (opt.vision && arch != "qwen35" && arch != "qwen35moe") {   // the M-RoPE table: the Qwen3.5 rotation's
-        std::fprintf(stderr, "strata (%s): --vision is off: pictures are read for qwen35 and qwen35moe\n", arch.c_str());
+    // the M-RoPE table: the Qwen3.5 rotation's (imrope, sections {11, 11, 10, 0}, 64 rotary dims).  XeMaya: Qwen 4
+    // (qwen4exp) rotates the same way, and its n-gram table hashes a picture's cells as <|image_pad|>, which is the
+    // id the rows replace here, so the ids the window stages are already the reference's (llama.cpp qwen4exp.cpp)
+    if (opt.vision && !vision_arch_ok(arch, opt.gguf)) {
+        std::fprintf(stderr, "strata (%s): --vision is off: pictures are read for qwen35, qwen35moe and qwen4exp "
+                     "(imrope, sections 11/11/10/0)\n", arch.c_str());
         opt.vision = false;
     }
     auto at_eos = [&](int32_t t) { return stop_eos && std::find(eos.begin(), eos.end(), t) != eos.end(); };
