@@ -77,9 +77,10 @@ the top of its `CMakeLists.txt`). The recipes above used one built against llama
 
 - The recipes above ran from a development build of the commit this release is cut from (the same engine and server
   source; the release commit adds documentation and the version only).
-- Built from a clean export of the release commit with `tools/xemaya/release.sh`; the result of its host and
-  CPU-device tests is under [Files](#files). No GPU was opened for the build.
-- Installed from the archive in a clean container: the result is under [Files](#files).
+- Built from a clean export of the release commit with `tools/xemaya/release.sh` (icpx 2026.2, contrib mode): its 16
+  host and CPU-device tests pass on the OpenCL CPU device. No GPU was opened for the build.
+- Installed from the archive in a clean Ubuntu 26.04 container: checksums, `setup`, the CPU-device selftest and the
+  parity tests pass, and the server answers against its mock engine.
 - On GPUs: the release build itself was not run on a GPU.
 
 ## Known limitations

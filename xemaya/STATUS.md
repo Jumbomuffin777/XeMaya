@@ -11,6 +11,19 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-07: XeMaya 0.3.0 prepared (CPU only; the release build has no GPU run)
+
+- **Release files:** `xemaya/RELEASE-0.3.0.md` (Qwen 4 recipes for the Arc Pro B70 / B65 / B60), CHANGELOG 0.3.0, version
+  `0.3.0`, README and QWEN4.md. Commit f90c2d9b3 on `xemaya/release-0.3.0`; not pushed, not tagged.
+- **Built** with `tools/xemaya/release.sh` from f90c2d9b3: 16 of 16 tests passed on the OpenCL CPU device.
+- **Artifacts:** `xemaya-0.3.0-linux-x86_64.tar.xz` (15,912,624 bytes, sha256
+  `bf7510ec542afd5eba6136268b6b876e18b10a6496f75f25b8b4b8444df31da5`), `xemaya-0.3.0-source.tar.gz` (7,679,336 bytes,
+  sha256 `df0adbb29f0912c9e2b03d69bf710543474275cf668d2fcc74bc2861887c1530`), `SHA256SUMS` (both verified).
+- **Clean install (Ubuntu 26.04 container):** checksums OK, `setup` exit 0, `selftest --cpu` PASS, CPU-device parity
+  PASS, the mock server answered a chat request.
+- **Not run:** any GPU check of the 0.3.0 build. The recipe numbers come from live services running a development build
+  of the same engine source (1b070f23b), not a controlled benchmark.
+
 ## 2026-12-05: XeMaya 0.2.0 prepared (CPU only; the release build has no GPU run)
 
 - **Release files:** `xemaya/RELEASE-0.2.0.md`, CHANGELOG 0.2.0, version `0.2.0` in `CMakeLists.txt`, README and INSTALL
