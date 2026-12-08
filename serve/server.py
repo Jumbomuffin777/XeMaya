@@ -5953,7 +5953,7 @@ def _openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cance
             call = cast(ToolCall, ev.call)          # (every tool_* event carries its call)
             if ev.kind == "reasoning" and ev.text:
                 # llama.cpp's reasoning_content and vLLM's reasoning: the same text, for a client that reads either
-                yield chunk({"reasoning_content": ev.text, "reasoning": ev.text})
+                yield chunk({"reasoning_content": ev.text})   # one field: clients that read both showed it twice (Frontier 0.10.2 H-3)
             elif ev.kind == "content" and ev.text:
                 yield chunk({"content": ev.text})
             elif ev.kind in ("tool_start", "tool_args") and call.name in customs:

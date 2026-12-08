@@ -4,6 +4,28 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 -->
 # Changelog
 
+## 0.3.1 — 2026-12-07
+
+One server fix and the latest Qwen 4 MTP measurements. The engine is unchanged from 0.3.0. Qwen 4 is still
+experimental; still **Linux and Intel Arc GPUs**. What was not checked is in the release notes
+(`xemaya/RELEASE-0.3.1.md`).
+
+### Fixed
+
+- **The streamed reasoning is sent once.** The OpenAI stream carried a turn's reasoning text in two fields,
+  `reasoning_content` and `reasoning` — "the same text, for a client that reads either" — so a client that read both
+  showed it twice (Frontier 0.10.2's H-3 saw it from its side and reads one field now). The server sends
+  `reasoning_content` alone; `serve/test_reasoning_once.py` covers the stream.
+
+### Measured
+
+- **Qwen 4 MTP on the three Arc Pro cards** (2026-12-07, live services): SC117's MTP-updated abliterated GSQ-RCO
+  IQ3_XXS, the BF16 n-gram table (`--ple`), int8 K/V (`--kv int8`) and `--spec 3`. B70: greedy **108.7 tok/s**,
+  sampled 83.2, prefill **1,907** (1,048,576 cells). B65: greedy **83–88.1**, sampled 64.5, prefill **1,220**
+  (1,048,576 cells). B60: greedy **76.6**, sampled 61.5, prefill **1,087** (524,288 cells). SC117
+  (`SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF`) published the MTP improvements. The 0.3.0 records stand where they
+  were higher: B65's 99.4 on a short request and B60's 81.2 decode.
+
 ## 0.3.0 — 2026-12-07
 
 Qwen 4 (Qwen4-35B-A3B) now runs with **a 1M-token context on a 32 GB card**, reads **pictures**, and has a recorded

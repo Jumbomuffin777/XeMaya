@@ -8,7 +8,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 
 **Native inference for Intel Arc. Built on XeStrata. Targeting Project Maya's models.**
 
-[![Release: 0.2.0](https://img.shields.io/badge/release-0.3.0-brightgreen)](https://github.com/Jumbomuffin777/XeMaya/releases/latest)
+[![Release: 0.3.1](https://img.shields.io/badge/release-0.3.1-brightgreen)](https://github.com/Jumbomuffin777/XeMaya/releases/latest)
 [![Status: beta](https://img.shields.io/badge/status-beta-green)](xemaya/STATUS.md)
 [![Backend: SYCL / Level Zero](https://img.shields.io/badge/backend-SYCL%20%2F%20Level%20Zero-blue)](docs/XE.md)
 [![Licence: LGPL v3+](https://img.shields.io/badge/licence-LGPL--3.0--or--later-blue)](COPYING.LESSER)
@@ -22,11 +22,11 @@ DeepSeek-V4.1-Flash, with experimental support for Qwen 4 and Inkling 2 Mini. It
 including Intel XMX paths, with multi-GPU layer splitting and VRAM / RAM / SSD expert tiers.
 The engine is built on XeStrata, rather than a llama.cpp server wrapper or a CUDA compatibility layer.
 
-> **Beta (0.3.0, 2026-12-07): Linux, Intel Arc GPUs.** Reference agreement is limited to the
+> **Beta (0.3.1, 2026-12-07): Linux, Intel Arc GPUs.** Reference agreement is limited to the
 > models, prompts and hardware recorded below; it does not establish production readiness. Each release
 > build passes its host tests, CPU-device kernel parity and a clean install before it is published (its
-> release notes have the result). The GPU results below come from development builds, not from the 0.3.0
-> release build. Read the [known limitations](INSTALL.md#known-limitations) and the [0.3.0 release notes](xemaya/RELEASE-0.3.0.md).
+> release notes have the result). The GPU results below come from development builds and live services, not from
+> the 0.3.1 release build. Read the [known limitations](INSTALL.md#known-limitations) and the [0.3.1 release notes](xemaya/RELEASE-0.3.1.md).
 
 ## Install
 
@@ -65,7 +65,7 @@ the correctness oracle in tests; it is not XeMaya's backend.
 | --- | --- | --- |
 | **Qwen3.8-Flash-Next** | Inherited XeStrata path; `qwen4exp` GGUF architecture | Benchmarked on B70 + B65; tools, reasoning and drafting advertised by the catalog. Direct-tier changes made later still need a fresh GPU check. |
 | **GLM-5.3-Flash** | `glm5-next`; setup lists Maya-S v2 / S24 / XS / M / L | Maya-S v2 checked on B70 + B65 + B60; 126/128 forced tokens on the chat-agent reference. A seven-turn tool session ran through the server. This is not validation of every listed quantisation. |
-| **Qwen 4** (Qwen4-35B-A3B), *experimental* | `qwen4exp` (its own shape) in the plain engine; MTP layer, QSA attention, Engram table, int8 K/V to 1M cells, pictures through `mmproj` + `strata-vision` | Recipes for Arc Pro B70 / B65 (1M context) and B60 (512K) with SC117's abliterated GSQ-RCO IQ3_XXS and the BF16 n-gram table ([0.3.0 notes](xemaya/RELEASE-0.3.0.md#recipes-and-speed)). Earlier: unsloth UD-Q8_K_XL on B65 against llama.cpp (a few prompts); UD-IQ4_XS on B60 for retrieval to 127K and tool calls through `--serve`. The batched prompt is not token-identical to the decode windows' prompt. The server's catalog still lists it as unsupported. See [QWEN4.md](xemaya/QWEN4.md). |
+| **Qwen 4** (Qwen4-35B-A3B), *experimental* | `qwen4exp` (its own shape) in the plain engine; MTP layer, QSA attention, Engram table, int8 K/V to 1M cells, pictures through `mmproj` + `strata-vision` | Recipes for Arc Pro B70 / B65 (1M context) and B60 (512K) with SC117's abliterated GSQ-RCO IQ3_XXS and the BF16 n-gram table ([0.3.0 notes](xemaya/RELEASE-0.3.0.md#recipes-and-speed); SC117's MTP improvements measured 2026-12-07 in the [0.3.1 notes](xemaya/RELEASE-0.3.1.md#recipes-and-speed)). Earlier: unsloth UD-Q8_K_XL on B65 against llama.cpp (a few prompts); UD-IQ4_XS on B60 for retrieval to 127K and tool calls through `--serve`. The batched prompt is not token-identical to the decode windows' prompt. The server's catalog still lists it as unsupported. See [QWEN4.md](xemaya/QWEN4.md). |
 | **Inkling 2 Mini**, *experimental* | Upstream Strata's `inkling2` engine, built by `tools/xemaya/build_inkling.sh` as `xemaya-inkling` | Logits agree with upstream's CPU backend on B65 (mean KL 0.008–0.014); Battlemage's three XMX paths are off by default. Not started by the server; contexts up to 4,096 checked. See [INKLING.md](xemaya/INKLING.md). |
 | **DeepSeek-V4.1-Flash** | `deepseek41`; compressed attention, Engram, chunked prefill and XMX attention | Coder GSQ-RCO IQ2_XXS: 16/16 forced tokens on both saved references on three GPUs. The regular (non-Coder) 384-expert IQ2_XXS file has speed results on two and three GPUs with the `0.1.0-alpha.1` build ([benchmark](xemaya/benchmarks/2026-11-10-ds41-flash-384/README.md)), without reference comparison. The server reads the model's DSML tool calls (checked against a fake engine and golden prompts, not with the model); qualified thinking and drafting are absent from the catalog. |
 
@@ -92,6 +92,7 @@ See [STATUS.md](xemaya/STATUS.md) for dates, settings, mismatches, incidents and
 | Qwen 4 abliterated GSQ-RCO IQ3_XXS, **B65**, 1,048,576 cells, `--kv int8 --spec 2`, development build of the 0.3.0 source ([recipes](xemaya/RELEASE-0.3.0.md#recipes-and-speed)) | 1,189 tok/s at 18,944 tokens (with `--spec 3`) | **73.0–84.9 tok/s**, mean 77.3 (400-token answers) | Live service, greedy. Same files on llama.cpp b12973 Vulkan: 174 prefill, 17.7–21.8 decode. |
 | Same file, **B60**, 524,288 cells | 963 tok/s at 18,944 tokens | **71.8–81.2 tok/s**, mean 75.8 | Live service; 3–6 experts a layer from RAM. |
 | Same file, **B70**, 1,048,576 cells | 888 tok/s at 18,944 tokens | 54.5–90.6 tok/s, mean 67.0 | Live service, shared with another client at the time. |
+| SC117's MTP-updated abliterated GSQ-RCO IQ3_XXS, **B70 / B65 / B60**, `--kv int8 --spec 3`, BF16 n-gram table ([0.3.1 notes](xemaya/RELEASE-0.3.1.md#recipes-and-speed)) | **1,907 / 1,220 / 1,087** tok/s (B70 / B65 / B60) | greedy **108.7 / 83–88.1 / 76.6**; sampled **83.2 / 64.5 / 61.5** tok/s | Live services, 2026-12-07; 1,048,576 cells on B70 and B65, 524,288 on B60. SC117's MTP improvements. The 0.3.0 records stand where higher: B65's 99.4 on a short request, B60's 81.2 decode. |
 | Qwen 4 UD-IQ4_XS, **B60**, development build, 1K–127K context, 135,168 cells ([release notes](xemaya/RELEASE-0.2.0.md#speed)) | 309.5 tok/s at 32,728 tokens; 293.8 at 126,936 | **63.8 → 59.7 tok/s** without drafts, **73.4 → 78.6** with `--spec 3` (1K → 127K) | Median of three. Same session, llama.cpp b12973 (1K → 127K): 59.9 → 21.9 without drafts, 54.9 → 31.2 with MTP. Speed only; the prefill is the batched path before its split-K change. |
 | Qwen 4 UD-Q8_K_XL, **B65**, development build of an earlier commit, 3,360-token prompt | 55 tok/s | 35.6 tok/s; 47.9 with one draft a window | Speed only; output checked against llama.cpp on a few prompts (one open-text prompt diverges at a near-tie). |
 | Inkling 2 Mini (upstream SQ-15 pack), **B65** | 152 tok/s at 2,048 tokens; 80–150 on short prompts | 34 tok/s | Speed only (XMX paths off). Inkling AtomicChat Q6_K GGUF: 154 / 32.2 tok/s. |

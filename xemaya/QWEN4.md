@@ -17,6 +17,8 @@ kernel, decode stays at 59-64 tok/s without drafts and 73-79 tok/s with `--spec 
 
 On 2026-12-07 (0.3.0): an int8 K/V cache with the selection gives 1M cells on a 32 GB card, `--vision` reads pictures,
 and the abliterated GSQ-RCO IQ3_XXS file has a recipe for each of the B70, B65 and B60 (next section).
+On 2026-12-07 (0.3.1): the server streams a turn's reasoning once, and SC117's MTP update of the file is measured
+on the three cards (the section after the 0.3.0 recipes).
 
 ## The 0.3.0 recipes: abliterated GSQ-RCO IQ3_XXS on the B70, B65 and B60 (2026-12-07)
 
@@ -47,6 +49,22 @@ strata --serve --native Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002
 - **K/V:** `qwen4exp` takes `--kv fp16` or `--kv int8`; the selection's split-K kernel and the dense rows' kernel read
   int8 since 1b070f23b. Only `XEMAYA_QWEN4_ATTEND=gather` needs FP16 and turns `--kv int8` off.
 - **Not available:** `--suffix-draft` on `qwen4exp`.
+
+## The 0.3.1 MTP measurements: SC117's MTP update on the B70, B65 and B60 (2026-12-07)
+
+SC117 published an MTP update of the abliterated GSQ-RCO IQ3_XXS file
+(`SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF`). On the live services of 2026-12-07 — the BF16 n-gram table with
+`--ple`, int8 K/V with `--kv int8`, MTP drafting with `--spec 3` — it measured:
+
+| Card | `--max-context` | Greedy decode, tok/s | Sampled decode, tok/s | Prefill, tok/s |
+| --- | ---: | --- | ---: | ---: |
+| B70 (32 GB) | 1,048,576 | **108.7** | 83.2 | **1,907** |
+| B65 (32 GB) | 1,048,576 | **83–88.1** | 64.5 | **1,220** |
+| B60 (24 GB) | 524,288 | **76.6** | 61.5 | **1,087** |
+
+These are the latest measurements on this file; they do not erase the 0.3.0 records where those were higher (B65's
+99.4 on a short request; B60's 81.2 decode). Conditions and details:
+[RELEASE-0.3.1.md](RELEASE-0.3.1.md#recipes-and-speed).
 
 ## How a qwen4exp file is run
 
