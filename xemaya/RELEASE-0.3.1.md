@@ -73,9 +73,10 @@ the top of its `CMakeLists.txt`).
   once (`reasoning_content`, no `reasoning` field) and answered correctly.
 - The engine is unchanged from 0.3.0 (the same engine source as the 0.3.0 release build); the fix is in
   `serve/server.py` only.
-- Built from a clean export of the release commit with `tools/xemaya/release.sh`; the result of its host and
-  CPU-device tests is recorded with the build-record commit. No GPU was opened for the build.
-- Installed from the archive: the result is recorded with the build-record commit.
+- Built from a clean export of the release commit with `tools/xemaya/release.sh` (icpx 2026.2, contrib mode): its 16
+  host and CPU-device tests pass on the OpenCL CPU device. No GPU was opened for the build.
+- Installed from the archive in a clean Ubuntu 26.04 container: checksums, `setup`, the CPU-device selftest and the
+  parity tests pass, and the server answers against its mock engine.
 - On GPUs: the release build itself was not run on a GPU; the fix ran on the three cards in service.
 
 ## Known limitations

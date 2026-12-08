@@ -11,6 +11,23 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-08: XeMaya 0.3.1 prepared (CPU only; the release build has no GPU run)
+
+- **Release files:** `xemaya/RELEASE-0.3.1.md` (the streamed-reasoning fix and SC117's MTP measurements on the three
+  cards), CHANGELOG 0.3.1, version `0.3.1`, README and QWEN4.md. Commit 65de36ee7 on `release/0.3.1`.
+- **Built** with `tools/xemaya/release.sh` from 65de36ee7 (icpx 2026.2, contrib mode, no GPU opened): 16 of 16 tests
+  passed on the OpenCL CPU device.
+- **Artifacts:** `xemaya-0.3.1-linux-x86_64.tar.xz` (15,882,496 bytes, sha256
+  `caac007c007d78a8dde6dc0b92f30fad05bfaa84c3a90e9d7654aa07a630d1d8`), `xemaya-0.3.1-source.tar.gz` (7,683,462 bytes,
+  sha256 `0819191ac513aa76d4e7844da246209dbd535f784341060486d45264c1eb8808`), `SHA256SUMS` (both verified).
+- **Clean install (Ubuntu 26.04 container):** checksums OK, `setup` exit 0, `selftest --cpu` PASS, CPU-device parity
+  PASS, the mock server answered a chat request.
+- **Regression (the fix):** `serve/test_reasoning_once.py` 2/2 pass; the full serve suite 977 passed, 24 skipped,
+  6949 subtests, 0 failed. The deployed service's `serve/server.py` is identical to this one.
+- **Not run:** any GPU check of the 0.3.1 build. The fix ran in service on the deployed cards (a streamed request on
+  the B70 showed the reasoning once); the MTP numbers come from the live services of 2026-12-07, not a controlled
+  benchmark.
+
 ## 2026-12-07: XeMaya 0.3.0 prepared (CPU only; the release build has no GPU run)
 
 - **Release files:** `xemaya/RELEASE-0.3.0.md` (Qwen 4 recipes for the Arc Pro B70 / B65 / B60), CHANGELOG 0.3.0, version
