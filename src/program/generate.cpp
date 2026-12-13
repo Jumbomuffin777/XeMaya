@@ -41,6 +41,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/stop_park.hpp"
 #include "strata/platform/thread_name.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/canon_expert.hpp"
@@ -2268,14 +2269,42 @@ void route_stop_signals() {
     // the process ended read memory the exit had unmapped (an engine memory fault, and a reset).  Of 7 engines ended
     // as everyday use's bench ends them (the server's process group at once) 4 faulted, with STRATA_COPY_ENGINE=0 as
     // well (the runtime's own copies), and none once drained, 2026-10-15.
-    std::thread([set] {
+    //
+    // #4: the drain alone still left about 1 stop in 6 in the middle of a prompt with a copy-engine CAT error on a B60
+    // (3 of 15), and the next engine's first copy could hang until a GT reset.  The xe driver frees the VM while the
+    // compute runtime's direct-submission rings still run; the runtime's idle controller stops them about 5 ms after
+    // the last work, and `_exit` skips the destructors that would.  So (strata/platform/stop_park.hpp):
+    //   1. the engine's own threads (main and the noted "strata-..." ones) are parked, so nothing new is queued;
+    //   2. the queues are drained as before;
+    //   3. the stop waits STRATA_STOP_SETTLE_MS (default 50, 0 to 1000) for the controller to stop the idle rings.
+    // On the B60 that was 0 of 12 stops with a CAT error (khayashi4337's measurement on #4, Ubuntu kernel 7.0.0-48,
+    // compute-runtime 26.05).  It narrows the window, it does not close it: a crash or SIGKILL can still hit it, and the
+    // driver fix is upstream's (drm/xe work item 9963).  STRATA_STOP_PARK=0 skips step 1.
+    const bool park = [] {
+        const char* v = std::getenv("STRATA_STOP_PARK");
+        return v == nullptr || *v == '\0' || std::strtol(v, nullptr, 10) != 0;
+    }() && strata::platform::install_stop_park();
+    const int settle_ms = [] {
+        const char* v = std::getenv("STRATA_STOP_SETTLE_MS");
+        return v != nullptr && *v != '\0' ? (int) std::clamp(std::strtol(v, nullptr, 10), 0L, 1000L) : 50;
+    }();
+    std::thread([set, park, settle_ms] {
         int sig = 0;
         while (sigwait(&set, &sig) != 0) {}
         std::thread([sig] {
             std::this_thread::sleep_for(std::chrono::seconds(5));
             _exit(128 + sig);
         }).detach();
+        strata::platform::ParkResult parked;
+        if (park) parked = strata::platform::park_engine_threads(std::chrono::milliseconds(200));
         strata::core::Runtime::finish_all();
+        if (settle_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(settle_ms));
+        // write(2), not stdio: a parked thread may hold stderr's lock
+        char line[160];
+        const int n = std::snprintf(line, sizeof line,
+                                    "strata generate: stopped on signal %d (%d of %d threads parked, queues drained, "
+                                    "%d ms settle)\n", sig, parked.parked, parked.asked, settle_ms);
+        if (n > 0) (void) !write(2, line, (size_t) std::min(n, (int) sizeof line - 1));
         _exit(128 + sig);
     }).detach();
 #endif
@@ -8863,6 +8892,7 @@ int main(int argc, char** argv) {
         bool& in_eof = in_shared->eof;
         std::thread([st = in_shared] {
             strata::platform::name_this_thread("strata-stdin");
+            strata::platform::note_parkable_thread();   // #4: parked on a stop (stop_park.hpp)
             strata::aux_cpus::pin_current_thread();
             // read(2) on the descriptor, not std::cin: glibc's exit() flushes every stdio stream and waits for
             // stdin's lock, which getline holds while it waits for input - an engine ending on an error (every
@@ -9016,6 +9046,7 @@ int main(int argc, char** argv) {
             if (limit > 0)
                 std::thread([limit, io_limit] {
                     strata::platform::name_this_thread("strata-watchdog");
+                    strata::platform::note_parkable_thread();   // #4: parked on a stop (stop_park.hpp)
                     strata::aux_cpus::pin_current_thread();
                     strata::core::Progress& p = strata::core::progress();
                     uint64_t last = p.beats.load(), ticks_at = p.ticks.load();
@@ -9467,6 +9498,7 @@ int main(int argc, char** argv) {
                 pending.empty())
                 adapt_run.th = std::thread([&] {
                     strata::platform::name_this_thread("strata-adapt");
+                    strata::platform::note_parkable_thread();   // #4: parked on a stop (stop_park.hpp)
                     adapt_run.ok = adapt();
                 });
             // --batch-mtp: a proposal is kept when the target picked it and there is room to emit both tokens
@@ -12551,6 +12583,7 @@ int main(int argc, char** argv) {
                     (adapt_period > 0 ? (p + a + 1) / adapt_period > p / adapt_period : ((rounds + 1) % o.adapt_every) == 0))
                     adapt_thr = std::thread([&] {
                         strata::platform::name_this_thread("strata-adapt");
+                        strata::platform::note_parkable_thread();   // #4: parked on a stop (stop_park.hpp)
                         strata::aux_cpus::pin_current_thread();
                         const Clock::time_point ta = Clock::now();
                         adapt_ok = adapt();
@@ -13724,6 +13757,7 @@ int main(int argc, char** argv) {
             if (adapt_period > 0 && (p + a + 1) / adapt_period > p / adapt_period)
                 adapt_thr = std::thread([&] {
                     strata::platform::name_this_thread("strata-adapt");
+                    strata::platform::note_parkable_thread();   // #4: parked on a stop (stop_park.hpp)
                     strata::aux_cpus::pin_current_thread();
                     adapt_ok = adapt();
                 });
