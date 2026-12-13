@@ -11,6 +11,7 @@
 
 #include "strata/core/pinned.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/platform/stop_park.hpp"
 #include "strata/platform/thread_name.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -730,6 +731,7 @@ void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
 // cached into a scratch buffer, so its pages are cached when the kernels read the mapping.
 void FileExpertSource::io_worker() {
     strata::platform::name_this_thread("strata-io");
+    strata::platform::note_parkable_thread();   // #4: parked on a stop (stop_park.hpp)
     for (;;) {
         int32_t layer, expert;
         bool ahead;

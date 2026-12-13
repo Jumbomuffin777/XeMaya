@@ -259,6 +259,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(aux_cpus_test tests/platform/aux_cpus_test.cpp)
   target_link_libraries(aux_cpus_test PRIVATE strata_platform)
   add_test(NAME aux_cpus_test COMMAND aux_cpus_test)
+  # XeMaya #4: the stop parks the engine's own threads before the drain; header-only, no GPU
+  add_executable(stop_park_test tests/platform/stop_park_test.cpp)
+  target_link_libraries(stop_park_test PRIVATE strata_platform)
+  add_test(NAME stop_park_test COMMAND stop_park_test)
+  set_tests_properties(stop_park_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
   # when the default CPU prefill share is armed (#1595, the host's memory): header-only rules, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

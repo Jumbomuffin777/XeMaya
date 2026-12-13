@@ -4,6 +4,15 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 -->
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A stop in the middle of a prompt** (SIGTERM or SIGINT) parks the engine's own threads, drains the GPUs' queues and
+  waits 50 ms (`STRATA_STOP_SETTLE_MS`) before the exit, so the runtime's direct-submission rings on the copy engine
+  stop before the xe driver frees the VM (#4, a stopgap; the driver fix is upstream's). A drain that waits on a parked
+  thread releases them after 1.5 s. `STRATA_STOP_PARK=0` skips the parking. Not yet run on a GPU.
+
 ## 0.3.1 — 2026-12-07
 
 One server fix and the latest Qwen 4 MTP measurements. The engine is unchanged from 0.3.0. Qwen 4 is still

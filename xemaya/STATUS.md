@@ -11,6 +11,22 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-13: #4, the engine's stop parks its threads and settles before the exit (no GPU used)
+
+- **What:** on SIGTERM / SIGINT the stop thread parks the engine's own threads (main and the noted `strata-*` ones,
+  `include/strata/platform/stop_park.hpp`), drains the queues as before, waits `STRATA_STOP_SETTLE_MS` (default 50,
+  0 to 1000) and `_exit`s. `STRATA_STOP_PARK=0` skips the parking. Some GPU kernels spin until a host thread raises a
+  flag (`wait_flag_ge`, `doorbell_wait`), so a drain still running 1.5 s after the park releases the threads and ends
+  as the drain alone did (the stop's stderr line says so). After khayashi4337's analysis on #4: on a B60 the
+  drain alone left 3 of 15 stops mid-prompt with a copy-engine CAT error, park + drain + 50 ms left 0 of 12 (their
+  measurement, not ours). The driver side is drm/xe work item 9963. This narrows the window on a stop; a crash or
+  SIGKILL can still hit it, and it is not shown to be the cause of the reporter's fault during a prefill. #4 stays open.
+- **Checked:** `stop_park_test` (new CTest entry: park, the unnoted thread left running, release) passed 20 of 20
+  with gcc and clang, and 5 of 5 under ASan + UBSan. The stop handler's own text, compiled with a stub drain, exits 143
+  with every noted thread parked and the unnoted one running, for each setting; with a stub drain that waits on a noted
+  thread's flag, it releases the threads after 1.5 s and exits at about 1.9 s. Not run: the engine's build (no SYCL compiler on this machine), the free and contrib-llvm
+  builds, the Windows cross build, and any GPU (**unverified**).
+
 ## 2026-12-08: XeMaya 0.3.1 prepared (CPU only; the release build has no GPU run)
 
 - **Release files:** `xemaya/RELEASE-0.3.1.md` (the streamed-reasoning fix and SC117's MTP measurements on the three

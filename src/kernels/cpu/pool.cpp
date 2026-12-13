@@ -4,6 +4,7 @@
 // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/stop_park.hpp"
 #include "strata/platform/thread_name.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/kernels/cpu/canon_expert.hpp"
@@ -424,6 +425,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, int first_core,
         if (core >= 0) worker_cpus_.push_back(core);
         threads_.emplace_back([this, i, core] {
             strata::platform::name_this_thread("strata-pool", i);
+            strata::platform::note_parkable_thread();   // #4: parked on a stop (stop_park.hpp)
             strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
             pin_this_thread(core);
             worker(i);
