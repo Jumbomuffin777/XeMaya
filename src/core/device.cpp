@@ -38,6 +38,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -213,9 +214,18 @@ bool xe_gpu_from_xe2() {
                 q.data = (uint64_t) (uintptr_t) buf.data();
                 if (ioctl(fd, DRM_IOCTL_XE_DEVICE_QUERY, &q) == 0) {
                     const auto* list = reinterpret_cast<const drm_xe_query_gt_list*>(buf.data());
-                    for (uint32_t i = 0; i < list->num_gt; ++i)
-                        if (list->gt_list[i].type == DRM_XE_QUERY_GT_TYPE_MAIN && list->gt_list[i].ip_ver_major >= 20)
-                            found = true;
+                    // ip_ver_major is read by its place, the 2 bytes after far_mem_regions: older uapi headers
+                    // (Ubuntu 24.04's linux-libc-dev 6.8) have no such field, only reserved[8] there, which a kernel
+                    // without the field leaves 0.  The struct's size is the same in both.
+                    for (uint32_t i = 0; i < list->num_gt; ++i) {
+                        const drm_xe_gt& gt = list->gt_list[i];
+                        uint16_t ip_ver_major = 0;
+                        std::memcpy(&ip_ver_major,
+                                    reinterpret_cast<const char*>(&gt) + offsetof(drm_xe_gt, far_mem_regions) +
+                                        sizeof(gt.far_mem_regions),
+                                    sizeof(ip_ver_major));
+                        if (gt.type == DRM_XE_QUERY_GT_TYPE_MAIN && ip_ver_major >= 20) found = true;
+                    }
                 }
             }
         }

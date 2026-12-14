@@ -12,6 +12,9 @@ SPDX-License-Identifier: LGPL-3.0-or-later
   waits 50 ms (`STRATA_STOP_SETTLE_MS`) before the exit, so the runtime's direct-submission rings on the copy engine
   stop before the xe driver frees the VM (#4, a stopgap; the driver fix is upstream's). A drain that waits on a parked
   thread releases them after 1.5 s. `STRATA_STOP_PARK=0` skips the parking. Not yet run on a GPU.
+- **The build with Ubuntu 24.04's kernel headers** (linux-libc-dev 6.8): `src/core/device.cpp` read `ip_ver_major`
+  from the xe uapi header, which 6.8's `drm/xe_drm.h` does not have. It now reads those 2 bytes by their place, so
+  older and newer headers both build (reported in #4).
 
 ## 0.3.1 — 2026-12-07
 

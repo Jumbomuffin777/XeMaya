@@ -11,6 +11,16 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-14: the build with Ubuntu 24.04's xe header (reported in #4, no GPU used)
+
+- **What:** `xe_gpu_from_xe2()` in `src/core/device.cpp` read `drm_xe_gt::ip_ver_major`, which Ubuntu 24.04's
+  linux-libc-dev 6.8 `drm/xe_drm.h` lacks, so `release.sh` stopped there. It now copies the 2 bytes after
+  `far_mem_regions`, where newer headers put `ip_ver_major` and 6.8 has the start of `reserved` (0 from a kernel
+  without the field). The struct is 96 bytes in both.
+- **Checked:** the function alone, with g++ and clang++ (`-Wall -Wextra -Werror`), against the 6.8 header and against
+  torvalds/linux master's `xe_drm.h`; with the new header a static assert holds that the place is `ip_ver_major`, and a
+  fake GT list reads back 20. **Unverified:** the whole engine build (no SYCL compiler here) and a run on an xe GPU.
+
 ## 2026-12-13: #4, the engine's stop parks its threads and settles before the exit (no GPU used)
 
 - **What:** on SIGTERM / SIGINT the stop thread parks the engine's own threads (main and the noted `strata-*` ones,
