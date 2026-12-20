@@ -75,15 +75,17 @@ FAMILIES = {
     # template, [TOOL_CALLS], reasoning effort) is wired in serve/; "mmproj_glob" likewise names the Pixtral
     # vision projector discovered beside the model: found, its --mmproj arg joins the launch and the record
     # advertises vision; absent, neither (text still runs).  Serve sends images to the engine's own encoder
-    # (serve/nemochonk.py, the --serve image= keys); the GPU proof is the N7 window.
+    # (serve/nemochonk.py, the --serve image= keys); the GPU proofs are the N7/N8 windows (see STATUS.md).
     "nemochonk": {
-        "family": "nemochonk-nano-95b", "label": "NemoChonk-Nano-95B", "state": "experimental", "tools": True,
+        "family": "nemochonk-nano-95b", "label": "NemoChonk-Nano-95B", "state": "verified", "tools": True,
         "reasoning": True, "vision": True, "draft": False,
-        "note": "Experimental: runs in the standalone xemaya-nemochonk engine, not the plain engine; the server "
-                "renders the Mistral v15 template with [TOOL_CALLS] tool calls and reasoning effort, and sends "
-                "image parts to the engine's own Pixtral encoder when an mmproj file sits beside the model "
-                "(checked with templates, fixtures and the mock engine without a GPU model run); it is not yet "
-                "checked against a reference on the Arc cards.",
+        "note": "Checked on B65+B70 against the Strata SYCL bar (UD-Q8_K_XL + MTP depth 2): prefill and decode "
+                "@512/@14855 beat the recorded bar 3/3 steady-state invocations; decode @3703 is within demonstrated "
+                "noise (steady 1/3, and the shipped defaults here are recorded not beaten on that cell). --promote 3 "
+                "is inert at full 14848/14848 VRAM residency: it is not credited for any result and must not be "
+                "flipped on this evidence. The server renders the Mistral v15 template with [TOOL_CALLS] and "
+                "reasoning effort (checked with templates, fixtures and the mock engine) and sends image parts to "
+                "the engine's own Pixtral encoder, GPU-checked in N7; limits in STATUS.md.",
         "exe": "xemaya-nemochonk", "model_arg": "--model", "ctx": 262144,
         "args": ["--gpus", "2", "--gpu-ids", "0,1", "--ctx", "262144", "--kv", "bf16", "--promote", "3",
                  "--expert-profile", "off"],
@@ -496,10 +498,13 @@ def describe(first, configs, engine):
 
 
 def server_config(model, engine):
-    # the model's own engine binary when describe() resolved one (a family's "exe"), else the --engine given
+    # the model's own engine binary when describe() resolved one (a family's "exe"), else the --engine given.
+    # "log" is the house form <configs>/<id>.engine.log beside the config file: serve sends engine stderr there,
+    # and without the key it goes to DEVNULL (serve/server.py StrataEngine), so every generated config carries it.
     return {"exe": model.get("exe") or str(engine), "args": model["engine_args"], "cwd": str(pathlib.Path(model["tokenizer"]).parent),
             "tokenizer": model["tokenizer"], "model_name": model["id"], "arch": model["architecture"],
-            "hybrid_file": model["hybrid_file"]}
+            "hybrid_file": model["hybrid_file"],
+            "log": str(pathlib.Path(model["config"]).parent / f"{model['id']}.engine.log")}
 
 UNIT = """[Unit]
 Description=XeMaya {name} (Frontier router model {mid})

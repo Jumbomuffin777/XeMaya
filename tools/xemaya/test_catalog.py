@@ -186,7 +186,7 @@ class Describe(unittest.TestCase):
         self.assertEqual(d["architecture"], "nemochonk")
         self.assertEqual(d["family"], "nemochonk-nano-95b")
         self.assertEqual(d["family_label"], "NemoChonk-Nano-95B")
-        self.assertEqual(d["state"], "experimental")
+        self.assertEqual(d["state"], "verified")   # N7/N8 GPU evidence vs the Strata bar (tg@3703 caveat in the note)
         self.assertEqual(d["files"], 2)
         self.assertEqual(d["context_trained"], 1048576)
         self.assertEqual(d["context_default"], 262144)
@@ -203,6 +203,10 @@ class Describe(unittest.TestCase):
         self.assertEqual(cfg["exe"], str(exe))      # the standalone engine beside engine/strata, not strata itself
         self.assertEqual(cfg["arch"], "nemochonk")
         self.assertEqual(cfg["args"], args)
+        # N9: generated configs carry the house log path (serve otherwise sends engine stderr to DEVNULL),
+        # and nothing else changes: the key set is exactly the pre-fix keys plus "log"
+        self.assertEqual(cfg["log"], str(configs / "xemaya-nemochonk-nano-95b-a7b-preview-ud-q8-k-xl.engine.log"))
+        self.assertEqual(set(cfg), {"exe", "args", "cwd", "tokenizer", "model_name", "arch", "hybrid_file", "log"})
 
     def test_nemochonk_mmproj_beside_it_adds_the_arg_and_vision(self):
         first, mtp, repo = self.nemochonk_layout(with_mmproj=True)
