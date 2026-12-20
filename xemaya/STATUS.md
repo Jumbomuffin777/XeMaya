@@ -61,6 +61,45 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
   long-context soaks beyond the bench prompts.
 - **Limits:** serve's `_count_tokens` / context-room check counts one placeholder per image (the expanded count is
   used in run accounting); `detail: "low"` still reads the full-size image; PDFs are text-only; decode @3703 as above.
+- **Tuning (T1–T4, 2026-12-20; dev branch, not yet in production `current/`):**
+  - T1 knob sweep (same-window baseline steady pp 756.17/1020.50/1023.83, tg 73.82/63.97/69.01;
+    placement 14848/14848 required to count):
+    - `--lookup 3` (depth 2): **SHIP.** tg steady +19.4/+15.9/+7.0% @512/@3703/@14855 vs the
+      same-window baseline, both reps beating both baseline reps at every size — but the @3703
+      headline is inflated by a dipped baseline rep2 (MTP acceptance 61.4%); the true @3703 gain
+      is +1..+16% (tightest pair +0.79%). Greedy byte-identical 5/5.
+    - `--chunk 2048 --vram-reserve-gb 0.15`: **SHIP.** pp +20.3/+18.0% @3703/@14855, both reps,
+      full placement first try (kv+scratch 0.89 GiB/GPU); pp@512 is a structural tie (a 512-token
+      prompt fits one chunk either way), judged ship-OK with that caveat.
+    - NO-SHIP: depth 3/4 (lose tg @512/@14855; their @3703 wins are dip-reversals), `--kv q8_0`
+      (tg @14855 −4.7% steady, pp −6/−7% — fails the >5% bar; coherent on the checks but slower),
+      `--split 19/23` (placement 93.2%/96.3% — disqualified; auto 21 is the only full-residency
+      split), `--cpu-threads 16` (noise). Combined lookup+chunk keeps the pp gains; its tg@3703
+      rep2 dip (65.64 vs rep1 78.47) is the known variance — the ship rests on the individual knobs,
+      not on the combined run.
+  - T2 profiling (8 invocations, no code changes): top hotspot is prefill grouped-MoE efficiency
+    vs chunk tokens (marginal rate 1013 tok/s @chunk1024 → 1195 @chunk2048; chunk4096 still rising
+    to 1340 but spills at 96.1%, an upper bound only). Decode verify overhead is #2 but bounded,
+    not isolated (the 23–41% figure assumes an unmeasured trunk-cost range — do not quote it as
+    measured). Host staging/cpu-threads/overlap/promote are inert at full residency; split 21 is
+    the unique placement-clean split (20/22 derived to spill). No per-kernel timers exist in the
+    SYCL engine and `intel_gpu_top` cannot read the xe cards, so per-card busy% is unmeasured.
+  - T3 kernel (commit `08f3da687`): KS64 slab on the C64 grouped-XMX tile only
+    (`launch_xmx_mxfp4_grouped`; C16/C32 stay KS32; no decode-path change). Steady pp +3.59%
+    @4096 vs the T2 baseline (**steady-only**: rep1 −1.91%, mean +0.84%) and +3.36% @14855
+    (**robust**: both reps clear the historical cluster). Placement 14848/14848; 5/5 greedy
+    byte-identical; needle exact. The pp512 steady 857.94 has no KS64 mechanism (C16 tile) and
+    is an unexplained anomaly — **not credited**.
+  - T4 ship: catalog defaults are now `--lookup 3 --chunk 2048 --vram-reserve-gb 0.15` alongside
+    the existing mtp-depth 2 / kv bf16 / promote 3 / expert-profile off; promote stays 3 (inert),
+    split and cpu-threads stay auto, state stays `verified`. Focused tests 84 passed/9 skipped;
+    full serve suite 1044 passed/24 skipped/7026 subtests (baseline unchanged); dev rebuild
+    baseline tests 20/20. Serve proof with the shipped config on the rebuilt dev deploy
+    (safety-guarded, port 18156): load 23.55 s with `chunk=2048` in the loaded line, placement
+    14848/14848 (kv+scratch 0.89 GiB/GPU), text `17*23` → `391`, vision `[mmproj] 224x224 -> 71
+    vision tokens (…, nans=0, gpu)` with a coherent reply, one 32-token temp-0 decode coherent
+    (serve-reported 59.3 tok/s, drafts 14/28 accepted); clean SIGTERM shutdown, guard status 0,
+    journal 0 guard-pattern hits, production still unloaded.
 
 ## 2026-12-14: the build with Ubuntu 24.04's xe header (reported in #4, no GPU used)
 
