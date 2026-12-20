@@ -172,6 +172,9 @@ ANSWER_RESERVE_MIN = 512
 # and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
 REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
+# NemoChonk's thinking closes with [/THINK] (serve/nemochonk.py's wrap-up wording, Strata's dialect)
+NEMOCHONK_REASONING_CLOSE = "\n[/THINK]\n"
+NEMOCHONK_REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.[/THINK]"
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
 # low-effort instruction in place of the xhigh one.  Both off by default.
@@ -3183,6 +3186,10 @@ class ByteTokenizer:
     def control_tokens(self):
         return [s for s in self.SPECIALS if s not in self.ALWAYS]
 
+    @property
+    def user_defined_tokens(self):
+        return [s for s in self.SPECIALS if s in self.ALWAYS]
+
     def encode(self, text, parse_special=False, plain=()):
         return self.encode_marked(text, parse_special, plain)[0]
 
@@ -3369,7 +3376,8 @@ class Service:
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.vision_error: str | None = None           # why the configured encoder did not start (images off)
         self.vision_fallback: str | None = None        # why a later encoder serves instead of the configured one
-        self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+        self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+                                   + list(getattr(tokenizer, "user_defined_tokens", ())))
         # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.fit_max_tokens = fit_max_tokens
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -4277,7 +4285,10 @@ class Service:
         kwargs = {"enable_thinking": True, **kwargs}
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
-        if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
+        # a template that never reads add_generation_prompt (NemoChonk's renders the whole history) has no
+        # generation-prompt tail to splice the effort turn into: rendered as asked
+        if not self.effort_end or not getattr(self.template, "uses_generation_prompt", True) \
+                or (not off and effort in (None, "", "xhigh", "high")):
             return self.template.render(messages, tools=tools, **kwargs)
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
@@ -4579,7 +4590,8 @@ class Service:
             effort = kwargs.get("reasoning_effort")
             off = kwargs.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-                  if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
+                  if self.effort_end and getattr(self.template, "uses_generation_prompt", True)
+                  and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
             kw["add_generation_prompt"] = False
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
@@ -4738,6 +4750,11 @@ class Service:
         reader = GlmOutputParser if form == "glm" else OutputParser
         if form == "dsml":      # DeepSeek-V4.1's call block, rewritten as it streams into the form OutputParser reads
             from serve.dsml import DsmlOutputParser as reader
+        if form == "nemochonk":      # NemoChonk's [THINK]/[TOOL_CALLS] text, rewritten as it streams (serve/nemochonk.py)
+            from serve.nemochonk import NemochonkOutputParser as reader
+        # the text that closes the thinking for a budget/loop-close/retry, in this model's own spelling
+        close_text = NEMOCHONK_REASONING_CLOSE if form == "nemochonk" else REASONING_CLOSE
+        wrap_text = NEMOCHONK_REASONING_WRAP_UP if form == "nemochonk" else REASONING_WRAP_UP
         # #4663: a tool this conversation already called counts as declared (with_history_tools)
         parser = (HarmonyParser(thinking=thinking, tools=tools) if harmony else
                   reader(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
@@ -5035,7 +5052,7 @@ class Service:
                             if act.kind == loop_guard.CLOSE_THINKING and not closing:
                                 act = act._replace(kind=loop_guard.PENALTY)
                             if closing:
-                                extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                                extra = self.tok.encode(close_text, parse_special=True)
                                 if max_new - n - len(extra) < 1:
                                     extra = []
                                 for t in extra:
@@ -5095,7 +5112,7 @@ class Service:
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                            extra = self.tok.encode(close_text, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -5119,7 +5136,7 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = REASONING_WRAP_UP + (force or "")
+                            text = wrap_text + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None

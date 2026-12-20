@@ -251,6 +251,10 @@ class Tokenizer:
                 if ty in (3, 4):
                     self.special_tokens[tokens[i]] = i
         always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
+        # Exposed distinctly (the two classes above): serve's literal protection (serve/frontend.py
+        # literal_tags) must keep a quoted type-4 literal as text too, not only CONTROL ones - the
+        # type-4 tokens are matched even without parse_special, so nothing else stops them.
+        self.user_defined_tokens = always
         self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
         # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
         # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
