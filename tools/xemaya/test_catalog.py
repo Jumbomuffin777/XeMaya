@@ -151,8 +151,9 @@ class Describe(unittest.TestCase):
         d = self.describe(f)
         self.assertTrue(d["ready"], d["missing"])
 
-    def nemochonk_layout(self, with_mtp=True, second_shard=True):
-        """The real host layout: UD-Q8_K_XL shards in a quant folder, the mtp-*.gguf head in its parent."""
+    def nemochonk_layout(self, with_mtp=True, second_shard=True, with_mmproj=False):
+        """The real host layout: UD-Q8_K_XL shards in a quant folder, the mtp-*.gguf head and the
+        mmproj-BF16.gguf vision projector in its parent."""
         repo = self.root / "NemoChonk-Nano-95B-A7B-Preview-GGUF"
         root = repo / "UD-Q8_K_XL"
         stem = "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL"
@@ -163,6 +164,8 @@ class Describe(unittest.TestCase):
         mtp = repo / "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
         if with_mtp:
             write_gguf(mtp, {}, [])
+        if with_mmproj:
+            write_gguf(repo / "mmproj-BF16.gguf", {}, [])
         return first, mtp, repo
 
     def nemochonk_engine(self):
@@ -200,6 +203,41 @@ class Describe(unittest.TestCase):
         self.assertEqual(cfg["exe"], str(exe))      # the standalone engine beside engine/strata, not strata itself
         self.assertEqual(cfg["arch"], "nemochonk")
         self.assertEqual(cfg["args"], args)
+
+    def test_nemochonk_mmproj_beside_it_adds_the_arg_and_vision(self):
+        first, mtp, repo = self.nemochonk_layout(with_mmproj=True)
+        proj = repo / "mmproj-BF16.gguf"               # the parent folder, as on this host
+        self.nemochonk_engine()
+        d = self.describe(first)
+        self.assertTrue(d["ready"], d["missing"])
+        self.assertEqual(d["mmproj"]["selected"], str(proj))
+        self.assertTrue(d["capabilities"]["vision"])
+        self.assertEqual(d["engine_args"], ["--model", str(first), "--mtp-gguf", str(mtp), "--mtp-depth", "2",
+                                            "--mmproj", str(proj),
+                                            "--gpus", "2", "--gpu-ids", "0,1", "--ctx", "262144", "--kv", "bf16",
+                                            "--promote", "3", "--expert-profile", "off"])
+
+    def test_nemochonk_without_an_mmproj_file_has_no_vision_or_arg(self):
+        first, _, _ = self.nemochonk_layout()          # no mmproj anywhere
+        self.nemochonk_engine()
+        d = self.describe(first)
+        self.assertTrue(d["ready"], d["missing"])      # text still runs
+        self.assertIsNone(d["mmproj"]["selected"])
+        self.assertEqual(d["mmproj"]["candidates"], [])
+        self.assertFalse(d["capabilities"]["vision"])
+        self.assertNotIn("--mmproj", d["engine_args"])
+
+    def test_nemochonk_mmproj_in_the_same_folder_is_found(self):
+        first, _, _ = self.nemochonk_layout()
+        self.nemochonk_engine()
+        proj = first.parent / "mmproj-BF16.gguf"       # beside the shards, not in the parent
+        write_gguf(proj, {}, [])
+        d = self.describe(first)
+        self.assertEqual(d["mmproj"]["selected"], str(proj))
+        self.assertTrue(d["capabilities"]["vision"])
+        self.assertEqual(d["engine_args"][2:4], ["--mtp-gguf", d["mtp"]["selected"]])
+        i = d["engine_args"].index("--mmproj")
+        self.assertEqual(d["engine_args"][i:i + 2], ["--mmproj", str(proj)])
 
     def test_nemochonk_without_an_mtp_file_runs_without_mtp_args(self):
         first, _, _ = self.nemochonk_layout(with_mtp=False)

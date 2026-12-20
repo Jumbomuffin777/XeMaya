@@ -72,18 +72,23 @@ FAMILIES = {
     # beside the model (mtp_candidates).  A family with its own "exe" also skips the plain engine's expert-kernel
     # check in describe(): the standalone engine's kernels are not that check's subject (NemoChonk's routed
     # experts are up/down MXFP4 at the 768 latent, with no gate tensor).  The server dialect (Mistral v15
-    # template, [TOOL_CALLS], reasoning effort) is wired in serve/; vision waits for the --mmproj story.
+    # template, [TOOL_CALLS], reasoning effort) is wired in serve/; "mmproj_glob" likewise names the Pixtral
+    # vision projector discovered beside the model: found, its --mmproj arg joins the launch and the record
+    # advertises vision; absent, neither (text still runs).  Serve sends images to the engine's own encoder
+    # (serve/nemochonk.py, the --serve image= keys); the GPU proof is the N7 window.
     "nemochonk": {
         "family": "nemochonk-nano-95b", "label": "NemoChonk-Nano-95B", "state": "experimental", "tools": True,
-        "reasoning": True, "vision": False, "draft": False,
+        "reasoning": True, "vision": True, "draft": False,
         "note": "Experimental: runs in the standalone xemaya-nemochonk engine, not the plain engine; the server "
-                "renders the Mistral v15 template with [TOOL_CALLS] tool calls and reasoning effort (checked "
-                "with templates, fixtures and the mock engine without a GPU model run); it is not yet checked "
-                "against a reference on the Arc cards.",
+                "renders the Mistral v15 template with [TOOL_CALLS] tool calls and reasoning effort, and sends "
+                "image parts to the engine's own Pixtral encoder when an mmproj file sits beside the model "
+                "(checked with templates, fixtures and the mock engine without a GPU model run); it is not yet "
+                "checked against a reference on the Arc cards.",
         "exe": "xemaya-nemochonk", "model_arg": "--model", "ctx": 262144,
         "args": ["--gpus", "2", "--gpu-ids", "0,1", "--ctx", "262144", "--kv", "bf16", "--promote", "3",
                  "--expert-profile", "off"],
-        "mtp_glob": "mtp-*.gguf", "mtp_arg": "--mtp-gguf", "mtp_args": ["--mtp-depth", "2"]},
+        "mtp_glob": "mtp-*.gguf", "mtp_arg": "--mtp-gguf", "mtp_args": ["--mtp-depth", "2"],
+        "mmproj_glob": "mmproj-*.gguf", "mmproj_arg": "--mmproj"},
 }
 # Inkling (inkling2, and inkling2_loop for its looped-core layout): upstream Strata runs it in a separate engine
 # (engine/src/inkling2, `strata-inkling`, with a SYCL backend for Arc); XeMaya builds it (tools/xemaya/build_inkling.sh)
@@ -310,9 +315,10 @@ def engram_candidates(first):
 
 
 def mtp_candidates(first, pattern):
-    """Files that may be the MTP head file for the model of `first`: `pattern` (a family's "mtp_glob", e.g.
-    mtp-*.gguf) in its own folder or the folder above it (unsloth's layout: <repo>/<quant>/ shards and
-    <repo>/mtp-*.gguf in the parent).  The model file itself is never its own head file."""
+    """Files beside the model of `first` matching `pattern` (a family's "mtp_glob", e.g. mtp-*.gguf, or its
+    "mmproj_glob", e.g. mmproj-*.gguf): in the model's own folder or the folder above it (unsloth's layout:
+    <repo>/<quant>/ shards and <repo>/mtp-*.gguf / <repo>/mmproj-*.gguf in the parent).  The model file itself
+    is never its own sibling file."""
     seen, out = set(), []
     for d in (first.parent, first.parent.parent):
         if not d.is_dir():
@@ -423,6 +429,18 @@ def describe(first, configs, engine):
         mtp = {"selected": str(found[0]) if found else None, "candidates": [str(p) for p in found]}
         if found:
             args += [fam["mtp_arg"], str(found[0]), *fam.get("mtp_args", [])]
+    # the vision projector, discovered the same way: a family's "mmproj_glob" names it (e.g. mmproj-*.gguf in
+    # the model folder or the folder above it, unsloth's layout).  Found, its arg joins the launch after the
+    # MTP head's and this record advertises vision; absent, no arg and no vision for this record (the model
+    # still runs as text) - vision follows the file actually beside this model, not the family's word alone.
+    mmproj = None
+    vision = fam["vision"]
+    if fam.get("mmproj_glob"):
+        found = mtp_candidates(first, fam["mmproj_glob"])
+        mmproj = {"selected": str(found[0]) if found else None, "candidates": [str(p) for p in found]}
+        vision = bool(found)
+        if found:
+            args += [fam["mmproj_arg"], str(found[0])]
     args += fam["args"]
     if engram and engram["selected"] and engram.get("own") is False:
         args += ["--ple", engram["selected"]]
@@ -438,7 +456,7 @@ def describe(first, configs, engine):
         # for a front-end that plans a hybrid segment: the blocks, and the floats a row has where they are cut
         "blocks": int(meta.get(f"{arch}.block_count") or 0), "embedding_length": int(meta.get(f"{arch}.embedding_length") or 0),
         "state": fam["state"], "note": fam["note"],
-        "capabilities": {"tools": fam["tools"], "reasoning": fam["reasoning"], "vision": fam["vision"],
+        "capabilities": {"tools": fam["tools"], "reasoning": fam["reasoning"], "vision": vision,
                          "streaming": True, "draft": fam["draft"]},
         "engine_args": args, "ready": True, "missing": [],
     }
@@ -447,6 +465,8 @@ def describe(first, configs, engine):
         out["bytes_engram"] = engram.get("bytes") or 0
     if mtp is not None:
         out["mtp"] = mtp
+    if mmproj is not None:
+        out["mmproj"] = mmproj
     if fam.get("exe") and exe is not None:
         out["exe"] = exe
     if missing_files:
