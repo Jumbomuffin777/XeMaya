@@ -21,8 +21,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
 from serve.frontend import ChatTemplate, forced_call, literal_tags, openai_to_messages  # noqa: E402
-from serve.nemochonk import NemochonkDialect, NemochonkOutputParser, to_nemochonk_force  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.nemochonk import NemochonkDialect, NemochonkOutputParser, encode_image_path, to_nemochonk_force  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, serve  # noqa: E402
 
 TEMPLATE = ROOT / "serve" / "fixtures" / "nemochonk" / "chat_template.jinja"
 CTX = 8192
@@ -394,6 +394,202 @@ class ServerRoutes(unittest.TestCase):
         text = self.prompt()
         self.assertNotIn("[MODEL_SETTINGS]", text)
         self.assertTrue(text.endswith("[INST]Hi[/INST][THINK][/THINK]"), text)
+
+
+def data_url(payload: bytes) -> str:
+    import base64
+    return "data:image/png;base64," + base64.b64encode(payload).decode()
+
+
+# Minimal PNG-magic payloads: Vision.normalize passes the PNG magic straight through (no decode), which is
+# all the file-writing side needs; the engine's real decode is the N7 GPU proof.
+PNG_ONE = b"\x89PNG\r\n\x1a\nfirst picture"
+PNG_TWO = b"\x89PNG\r\n\x1a\nsecond picture"
+
+
+class CapturingEngine(MockEngine):
+    """MockEngine that also reports what serve intended for the real engine: the INFO facts (images=1 when
+    the --mmproj engine runs), the sampling dict per generate call, and each picture file's bytes as they
+    were while the engine would have read them."""
+
+    def __init__(self, *args, images=1, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.info = {"images": images}
+        self.calls = []
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        from pathlib import Path
+        files = list((sampling or {}).get("strata_nemochonk_images") or [])
+        self.calls.append({"sampling": dict(sampling or {}), "files": files,
+                           "bytes": [Path(f).read_bytes() if Path(f).exists() else None for f in files]})
+        yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+
+class VisionWiring(unittest.TestCase):
+    """Pixtral images (serve/nemochonk.py + Service.prompt_ids): one [IMG] placeholder per picture in the
+    ids (the GGUF template writes them; a single trailing image of a user turn moves to the turn's front,
+    as mistral_common does), the picture files handed to the engine in prompt order as image= keys, and a
+    clean 400 whenever the engine has no projector (INFO images != 1).  No daemon, no GENI, no GPU."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = TekkenFake()
+        cls.engine = CapturingEngine(cls.tok, "I see a square.", max_context=CTX)
+        cls.svc = Service(cls.engine, cls.tok, ChatTemplate(TEMPLATE))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def post(self, body):
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def prompt(self):
+        return self.tok.decode(self.engine.last_prompt)
+
+    @property
+    def img_id(self):
+        return 256 + SPECIALS.index("[IMG]")
+
+    def test_sampling_keys_carry_the_image_paths(self):
+        """The GEN line spelling (nc_main.cpp's image= keys): percent then space, one key per picture."""
+        self.assertEqual(encode_image_path("/tmp/a b%c.png"), "/tmp/a%20b%25c.png")
+        keys = StrataEngine.sampling_keys({"strata_nemochonk_images": ["/tmp/a b%c.png", "/tmp/e.png"]})
+        self.assertIn(" image=/tmp/a%20b%25c.png image=/tmp/e.png", keys)
+        self.assertNotIn("image=", StrataEngine.sampling_keys({}))
+        self.assertNotIn("image=", StrataEngine.sampling_keys({"strata_nemochonk_images": []}))
+
+    def test_single_image_turn(self):
+        before = len(self.engine.calls)
+        status, _ = self.post({"model": "m", "max_tokens": 50, "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": data_url(PNG_ONE)}}]}]})
+        self.assertEqual(status, 200)
+        # the template moves the single trailing image to the front of the user turn (mistral_common's rule)
+        self.assertIn("[INST][IMG]what is this?[/INST]", self.prompt())
+        self.assertEqual(self.engine.last_prompt.count(self.img_id), 1)   # one placeholder, engine expands it
+        call = self.engine.calls[before]
+        self.assertEqual(len(call["files"]), 1)
+        self.assertEqual(call["bytes"], [PNG_ONE])                        # the picture file, in prompt order
+        self.assertFalse(__import__("pathlib").Path(call["files"][0]).exists())   # deleted when the run ended
+
+    def test_image_first_renders_the_same(self):
+        status, _ = self.post({"model": "m", "max_tokens": 50, "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": data_url(PNG_ONE)}},
+            {"type": "text", "text": "what is this?"}]}]})
+        self.assertEqual(status, 200)
+        self.assertIn("[INST][IMG]what is this?[/INST]", self.prompt())
+        self.assertEqual(self.engine.last_prompt.count(self.img_id), 1)
+
+    def test_multi_image_turn_in_prompt_order(self):
+        before = len(self.engine.calls)
+        status, _ = self.post({"model": "m", "max_tokens": 50, "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": data_url(PNG_ONE)}},
+            {"type": "text", "text": "both?"},
+            {"type": "image_url", "image_url": {"url": data_url(PNG_TWO)}}]}]})
+        self.assertEqual(status, 200)
+        self.assertIn("[INST][IMG]both?[IMG][/INST]", self.prompt())
+        self.assertEqual(self.engine.last_prompt.count(self.img_id), 2)
+        call = self.engine.calls[before]
+        self.assertEqual(call["bytes"], [PNG_ONE, PNG_TWO])   # image= keys in prompt order, engine's order
+
+    def test_image_in_user_turn_and_tool_result(self):
+        before = len(self.engine.calls)
+        status, _ = self.post({"model": "m", "max_tokens": 50, "tools": [READ_FILE], "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "read this chart"},
+                {"type": "image_url", "image_url": {"url": data_url(PNG_ONE)}}]},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "read_file", "arguments": "{\"path\": \"chart.png\"}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "image_url", "image_url": {"url": data_url(PNG_TWO)}}]}]})
+        self.assertEqual(status, 200)
+        text = self.prompt()
+        self.assertIn("[INST][IMG]read this chart[/INST]", text)
+        self.assertIn("[TOOL_RESULTS][IMG][/TOOL_RESULTS]", text)
+        self.assertEqual(self.engine.last_prompt.count(self.img_id), 2)
+        self.assertEqual(self.engine.calls[before]["bytes"], [PNG_ONE, PNG_TWO])
+
+    def test_unreadable_tool_picture_becomes_a_note_not_a_400(self):
+        # a tool's picture serve cannot read is omitted with a note (the conversation must not be poisoned);
+        # a user's own picture is the 400 below instead
+        status, _ = self.post({"model": "m", "max_tokens": 50, "tools": [READ_FILE], "messages": [
+            {"role": "user", "content": "read it"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "read_file", "arguments": "{\"path\": \"x.png\"}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "image_url", "image_url": {"url": data_url(b"not a picture at all")}}]}]})
+        self.assertEqual(status, 200)
+        self.assertIn("[image omitted:", self.prompt())
+        self.assertNotIn("strata_nemochonk_images", self.engine.calls[-1]["sampling"])
+
+    def test_quoted_img_text_is_not_a_picture(self):
+        before = len(self.engine.calls)
+        status, _ = self.post({"model": "m", "max_tokens": 50, "messages": [
+            {"role": "user", "content": "the token [IMG] stands for a picture"}]})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.engine.last_prompt.count(self.img_id), 0)    # literal text, byte ids
+        self.assertIn("the token [IMG] stands for a picture", self.prompt())
+        self.assertEqual(self.engine.calls[before]["files"], [])
+
+    def test_image_without_a_projector_is_a_clean_400(self):
+        for images in (0, None):
+            with self.subTest(images=images):
+                engine = CapturingEngine(self.tok, "ok", max_context=CTX, images=images or 0)
+                if images is None:
+                    engine.info = {}                        # an engine that never said images= at all
+                svc = Service(engine, self.tok, ChatTemplate(TEMPLATE))
+                httpd = serve(svc, port=0)
+                try:
+                    req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                                 data=json.dumps({"model": "m", "max_tokens": 50, "messages": [
+                                                     {"role": "user", "content": [
+                                                         {"type": "image_url",
+                                                          "image_url": {"url": data_url(PNG_ONE)}}]}]}).encode(),
+                                                 headers={"Content-Type": "application/json"})
+                    try:
+                        with urllib.request.urlopen(req, timeout=30) as resp:
+                            status, body = resp.status, json.loads(resp.read())
+                    except urllib.error.HTTPError as e:
+                        with e:
+                            status, body = e.code, json.loads(e.read())
+                    self.assertEqual(status, 400, body)
+                    self.assertIn("cannot read images", body["error"]["message"])
+                    self.assertEqual(engine.calls, [])      # the engine was never sent the request
+                    # ... and the same server still answers text
+                    req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                                 data=json.dumps({"model": "m", "max_tokens": 50, "messages": [
+                                                     {"role": "user", "content": "hi"}]}).encode(),
+                                                 headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        self.assertEqual(resp.status, 200)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+    def test_assistant_picture_part_is_a_clean_refusal(self):
+        """The template writes [IMG] only for user/tool turns: a picture in an assistant turn has no
+        placeholder to expand, so it is refused cleanly (a ValueError - the HTTP 400 - before any file is
+        written or the engine called), never sent as a mismatched prompt."""
+        before = len(self.engine.calls)
+        with self.assertRaises(ValueError):
+            self.svc.prompt_ids([{"role": "user", "content": "hi"},
+                                 {"role": "assistant", "content": [
+                                     {"type": "image", "source": data_url(PNG_ONE)}]}], None, {})
+        self.assertEqual(len(self.engine.calls), before)
+        self.svc.drop_embeddings()
 
 
 if __name__ == "__main__":

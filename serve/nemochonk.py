@@ -382,6 +382,58 @@ def to_nemochonk_force(force: str | None) -> str | None:
     return CALLS + ((m.group(1) + ARGS) if m.group(1) else "")
 
 
+# --- Pictures.  Unlike the models serve encodes through its own vision daemon (strata-vision embeddings
+# over GENI), the standalone NemoChonk engine encodes pictures itself: it is started with --mmproj <the
+# Pixtral projector> (its INFO line then says images=1), the chat template writes one [IMG] placeholder per
+# picture (token id 10 in the real vocabulary; a single trailing image of a user turn moves to the front of
+# the turn, in the GGUF template itself), and serve sends one `image=<path>` key per picture, in prompt
+# order, on the GEN line; the engine reads each file, encodes it and expands that placeholder in place
+# (nc_main.cpp's --serve loop; Strata feat 99ba8478b "wire Pixtral mmproj vision through serve").  What is
+# wired here is only the file side: the picture files of one request and their protocol spelling.  Ported
+# from Strata's nemochonk_kind.py (feat b28d3f708), which delegates the writing to hy4_kind.write_images.
+IMG = "[IMG]"
+NO_IMAGES_REPLY = ("this NemoChonk engine was started without a Pixtral mmproj vision projector "
+                   "(--mmproj PATH), so it cannot read images")
+
+
+def encode_image_path(path) -> str:
+    """A file path as the protocol's `image=` value: percent as %25, spaces as %20 (the engine decodes both)."""
+    return str(path).replace("%", "%25").replace(" ", "%20")
+
+
+def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str]:
+    """The picture files of one request, in prompt order, for the engine to read: each source (a data: URL,
+    an http(s) URL, a local path, or bytes already fetched) is read by `load`, made one of the formats the
+    engine decodes (JPEG, PNG, BMP, GIF: `normalize`, which turns an EXIF-rotated JPEG upright and converts
+    WebP and the rest to PNG) and written under a unique per-request name (`<hash>-<nonce>-<idx>.<ext>`) so
+    one request's cleanup never unlinks a follow-up request's copy of the same picture in multi-turn chat.
+    Returns the paths; the caller deletes them when the request ends.  A source that cannot be read is a
+    ValueError (a 400 that says so), and files already written for this request are removed."""
+    import hashlib
+    import secrets
+    import tempfile
+    from pathlib import Path
+    base = Path(folder) if folder else Path(tempfile.gettempdir()) / "xemaya-nemochonk-images"
+    base.mkdir(parents=True, exist_ok=True)
+    nonce = secrets.token_hex(6)
+    out: list[str] = []
+    try:
+        for idx, src in enumerate(sources):
+            if cancel is not None and cancel.is_set():
+                raise ValueError("the request was cancelled")
+            data = normalize(src if isinstance(src, bytes) else load(src))
+            ext = ".png" if data[:8] == b"\x89PNG\r\n\x1a\n" else ".jpg" if data[:3] == b"\xff\xd8\xff" \
+                else ".bmp" if data[:2] == b"BM" else ".gif" if data[:3] == b"GIF" else ".img"
+            p = base / f"{hashlib.sha256(data).hexdigest()[:24]}-{nonce}-{idx}{ext}"
+            p.write_bytes(data)
+            out.append(str(p))
+    except Exception:
+        for p in out:
+            Path(p).unlink(missing_ok=True)
+        raise
+    return out
+
+
 # The template's reasoning levels (nemochonk-chat_template.jinja: low, high or max; thinking off has no
 # [MODEL_SETTINGS] block - ChatTemplate renders that, frontend.py): a client's words -> the template's.
 # Strata's dialect table: medium is high, xhigh is max.
