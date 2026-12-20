@@ -27,14 +27,16 @@ __dpct_inline__ float xmx_clamped_relu2(float x, float clamp_scale, float inv_cl
     return (c > 0.0f) ? (c * c) : 0.0f;
 }
 
-template <int SGM_, int SGN_, int MT_, int NT_, int WG_>
+// XeMaya: KS is a template parameter (T3). KS32 remains the default so the
+// C16/C32 instantiations are unchanged; only C64 below selects KS64.
+template <int SGM_, int SGN_, int MT_, int NT_, int WG_, int KS_ = 32>
 struct Cfg {
     static constexpr int SG = 16;
     static constexpr int SGM = SGM_;
     static constexpr int SGN = SGN_;
     static constexpr int MT = MT_;
     static constexpr int NT = NT_;
-    static constexpr int KS = 32;
+    static constexpr int KS = KS_;
     static constexpr int BM = SGM * MT * 8;
     static constexpr int BN = SGN * NT * SG;
     static constexpr int NSG = SGM * SGN;
@@ -43,9 +45,15 @@ struct Cfg {
     static constexpr int LDB = KS + 8;
 };
 
-using C16 = Cfg<1, 16, 2, 1, 256>;   // 16x128, 4 tensor subgroups + loader threads
-using C32 = Cfg<2, 8, 2, 1, 256>;   // 32x64,  8 tensor subgroups + loader threads
-using C64 = Cfg<4, 8, 2, 1, 512>;   // 64x64, 16 tensor subgroups
+// XeMaya: BN comments corrected to the formula BN=SGN*NT*SG (256/128/128;
+// the old 128/64/64 comments were stale). BM/token thresholds unchanged.
+using C16 = Cfg<1, 16, 2, 1, 256>;   // 16x256, 16 tensor subgroups, KS32
+using C32 = Cfg<2, 8, 2, 1, 256>;   // 32x128, 16 tensor subgroups, KS32
+// XeMaya T3: the C64 tile is the one ship chunk2048 selects (tokens_hint=T,
+// 2048*10 > 32*512). KS64 loads two 32-wide MXFP4 sub-blocks per slab, halving
+// the 2 work-group barriers per K-block; the kk MMA step order (16-wide) and
+// the per-32 scale semantics are unchanged, so accumulation order is preserved.
+using C64 = Cfg<4, 8, 2, 1, 512, 64>;  // 64x128, 32 tensor subgroups, KS64
 
 template <int MODE, int ID>
 class nc_xmx_mxfp4_kname;
@@ -87,7 +95,11 @@ void launch_xmx_mxfp4_grouped(
                 int32_t* ptok = stok.template get_multi_ptr<sycl::access::decorated::no>().get();
 
                 const int cnt = grp.count;
-                const int Kb = K >> 5;
+                // XeMaya T3: Kb counts KS-wide slabs; Ksb counts the 32-wide
+                // MXFP4 scale blocks actually stored per row (one scale byte per
+                // 32 elements). KS32: Kb == Ksb; KS64: Kb == Ksb/2.
+                const int Kb = K / C::KS;
+                const int Ksb = K >> 5;
                 const int packed_row = K >> 1;
                 const uint8_t* wp_base = (MODE == 0) ? grp.w1_packed : grp.w2_packed;
                 const uint8_t* sp_base = (MODE == 0) ? grp.w1_scale : grp.w2_scale;
@@ -111,7 +123,7 @@ void launch_xmx_mxfp4_grouped(
                             jm::joint_matrix_fill(sg, acc[i][j], 0.0f);
 
                     for (int kb = 0; kb < Kb; ++kb) {
-                        const int k0 = kb * 32;
+                        const int k0 = kb * C::KS;  // XeMaya T3: was kb*32
                         constexpr int VA = C::BM * (C::KS / 8);
                         for (int v = lid; v < VA; v += C::WG) {
                             const int r = v / (C::KS / 8), c = (v % (C::KS / 8)) * 8;
@@ -124,18 +136,27 @@ void launch_xmx_mxfp4_grouped(
                             *reinterpret_cast<sycl::vec<uint16_t, 8>*>(pa + r * C::LDA + c) = x;
                         }
                         // One thread per (output row, 32-bit packed word).
-                        constexpr int NW = C::BN * 4;
+                        // XeMaya T3: words per row per slab = KS/8 (4 for KS32,
+                        // 8 for KS64). Each word covers 8 elements, so its
+                        // 32-wide scale sub-block inside the slab is wi>>2 and
+                        // its packed byte offset is (kb*(KS/32)+sub)*16+(wi&3)*4
+                        // (16 packed bytes per 32-wide block). Reduces to the old
+                        // code exactly at KS32.
+                        constexpr int W8 = C::KS / 8;
+                        constexpr int NW = C::BN * W8;
                         for (int v = lid; v < NW; v += C::WG) {
-                            const int r = v / 4;
-                            const int wi = v % 4;
+                            const int r = v / W8;
+                            const int wi = v % W8;
                             const int grow = n0 + r;
                             sycl::uint4 out(0u, 0u, 0u, 0u);
                             if (grow < N_out) {
-                                const int sbyte = (int)sp_base[(size_t)grow * Kb + kb];
+                                const int sub = wi >> 2;
+                                const int sblk = kb * (C::KS / 32) + sub;
+                                const int sbyte = (int)sp_base[(size_t)grow * Ksb + sblk];
                                 if (sbyte != 0) {
                                     const uint32_t w = *reinterpret_cast<const uint32_t*>(
                                         wp_base + (size_t)grow * packed_row +
-                                        (size_t)kb * 16 + wi * 4);
+                                        (size_t)sblk * 16 + (wi & 3) * 4);
                                     auto sc16 = [&](uint32_t nib) -> uint32_t {
                                         const uint32_t mag = nib & 7u;
                                         const uint32_t half = mag >> 1;
@@ -160,14 +181,9 @@ void launch_xmx_mxfp4_grouped(
                                                       b4 | (b5 << 16), b6 | (b7 << 16));
                                 }
                             }
-                            if (wi == 0)
-                                *reinterpret_cast<sycl::uint4*>(pb + r * C::LDB) = out;
-                            else if (wi == 1)
-                                *reinterpret_cast<sycl::uint4*>(pb + r * C::LDB + 8) = out;
-                            else if (wi == 2)
-                                *reinterpret_cast<sycl::uint4*>(pb + r * C::LDB + 16) = out;
-                            else
-                                *reinterpret_cast<sycl::uint4*>(pb + r * C::LDB + 24) = out;
+                            // XeMaya T3: word wi covers elements [wi*8, wi*8+8);
+                            // identical offsets to the old wi==0..3 chain at KS32.
+                            *reinterpret_cast<sycl::uint4*>(pb + r * C::LDB + wi * 8) = out;
                         }
                         it.barrier(sycl::access::fence_space::local_space);
 
@@ -273,6 +289,10 @@ bool nc_mxfp4_grouped_xmx(
                                          latent_accum, latent_dim, inter_dim,
                                          clamp_scale, 1.0f / clamp_scale);
     } else {
+        // XeMaya T3: the KS64 C64 slab needs both K dims 64-aligned (MODE0
+        // K=latent_dim, MODE1 K=inter_dim); otherwise fall back (return false)
+        // to the scalar grouped kernel rather than launch a mis-shaped slab.
+        if (((latent_dim | inter_dim) & 63) != 0) return false;
         launch_xmx_mxfp4_grouped<0, C64>(stream, latent_in, d_groups, n_groups,
                                          d_group_tok_ids, d_group_weights, inter_out,
                                          latent_accum, inter_dim, latent_dim,

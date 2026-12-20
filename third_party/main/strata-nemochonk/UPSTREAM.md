@@ -68,9 +68,10 @@ engine links; upstream's five-TU library also serves the main engine, which is n
 `tools/xemaya/build_nemochonk.sh` drives it.
 
 Four upstream mainline commits (the N1 audit's whole take list; no other mainline commit is taken)
-and one verify-only fix land in five files, each change marked `XeMaya:` in the file. Those five
-files are therefore under LGPL-3.0-or-later AND MIT (see `REUSE.toml`); every other vendored file
-is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception notice):
+and one verify-only fix land in five files, each change marked `XeMaya:` in the file. A sixth
+vendored upstream file carries a XeMaya-only kernel change (item 7 below, tuning story T3). Those
+six files are therefore under LGPL-3.0-or-later AND MIT (see `REUSE.toml`); every other vendored
+file is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception notice):
 
 1. `engine/src/nemochonk/nc_http_server.hpp` — `08a73449b` direct take: an HTTP 400 when
    `response_format` is passed to `--port` (anything but `"type":"text"`).
@@ -102,6 +103,30 @@ is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception notice
    the `b28d3f708` archive this root `CMakeLists.txt` is therefore the sixth file that differs
    from base (the five cherry-pick files above plus this one; `UPSTREAM.md` is the other new
    XeMaya file).
+7. `engine/src/nemochonk/sycl/nc_mxfp4_xmx_sycl.cpp` — T3 (2026-12-20, XeMaya-only, no upstream
+   commit): `KS` becomes a `Cfg` template parameter (default 32, so the C16/C32 instantiations
+   are behavior-identical) and the C64 tile alone selects KS64. C64 is the tile the ship
+   chunk2048 prefill selects (`tokens_hint` is the chunk token count `T` from
+   `nc_engine_sycl.cpp`, so 2048×10 > 32×512 takes the C64 branch; no dispatch change was
+   needed). The hardcoded-32 sites move with `KS`: slab count `Kb=K/KS` (scale blocks counted
+   separately as `Ksb=K>>5`), A-load `k0=kb*KS`, B-load words-per-row `KS/8` with per-word
+   32-wide scale sub-block `wi>>2`, packed offset `(kb*(KS/32)+sub)*16+(wi&3)*4`, and the
+   `pb` store offset `wi*8`. A 64-aligned-dims guard on the C64 branch returns `false`
+   (scalar fallback) when either K dim is not 64-aligned. Variant choice and why: KS64 over a
+   wider C128-class BM tile — at chunk2048 the average group is 2048×10/512 = 40 tokens, below
+   even C64's BM, so BM128 would mostly add padding (and a WG1024 tile), while KS64 attacks the
+   measured serialization directly: the K-loop has 2 work-group barriers per 32-wide block
+   (after the combined A+B load, after MMA), so KS64 halves that cadence per token. A true
+   async double-buffer was not implemented: the same threads issue the smem stores and (in the
+   tensor subgroups) the MMA, and the SYCL port has no `cp.async` path to overlap a next-tile
+   load with MMA, so the wider single slab (two 32-wide sub-blocks per barrier pair) is the
+   realizable form. Numerics: the kk MMA step order (16-wide) and the per-32 scale decode are
+   unchanged, so accumulation order is preserved by construction. SLM for C64 rises from
+   ~15 KiB to ~27 KiB per work-group. Against the `b28d3f708` archive this file is therefore
+   the seventh file that differs from base (the five cherry-pick files, the root
+   `CMakeLists.txt`, and this one; `UPSTREAM.md` is the other new XeMaya file). The file was
+   byte-identical to the vendored base before this change (verified against the vendor
+   commit's copy).
 
 ## Build result (2026-12-19, this host, oneAPI 2026.2)
 

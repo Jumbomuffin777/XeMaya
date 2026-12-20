@@ -174,7 +174,7 @@ SPDX-License-Identifier = "LGPL-3.0-or-later AND MIT"
 
 # upstream Strata's SYCL NemoChonk engine (third_party/main/strata-nemochonk/UPSTREAM.md): MIT; its dpct/ helper
 # headers Apache-2.0 WITH LLVM-exception (Intel); its stb_image.h MIT or the Unlicense; the files XeMaya changes
-# (the N1 cherry-picks and the GEMV row-invariance port) are LGPL-3.0-or-later AND MIT
+# (the N1 cherry-picks, the GEMV row-invariance port, and the T3 KS64 grouped-XMX kernel) are LGPL-3.0-or-later AND MIT
 [[annotations]]
 path = ["third_party/main/strata-nemochonk/**"]
 SPDX-FileCopyrightText = "2026 Niko1221 and the Strata contributors"
@@ -195,7 +195,8 @@ path = ["third_party/main/strata-nemochonk/engine/src/nemochonk/nc_http_server.h
         "third_party/main/strata-nemochonk/engine/src/nemochonk/nc_tekken.hpp",
         "third_party/main/strata-nemochonk/engine/src/nemochonk/nc_engine.hpp",
         "third_party/main/strata-nemochonk/engine/src/nemochonk/sycl/nc_engine_sycl.cpp",
-        "third_party/main/strata-nemochonk/engine/src/nemochonk/sycl/nc_kernels_sycl.cpp"]
+        "third_party/main/strata-nemochonk/engine/src/nemochonk/sycl/nc_kernels_sycl.cpp",
+        "third_party/main/strata-nemochonk/engine/src/nemochonk/sycl/nc_mxfp4_xmx_sycl.cpp"]
 SPDX-FileCopyrightText = ["2026 Niko1221 and the Strata contributors", "2026 Jumbomuffin777 and the XeMaya contributors"]
 SPDX-License-Identifier = "LGPL-3.0-or-later AND MIT"
 
