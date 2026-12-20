@@ -71,13 +71,15 @@ FAMILIES = {
     # the plain engine's --native/--max-context, and "mtp_glob" names the external MTP head file discovered
     # beside the model (mtp_candidates).  A family with its own "exe" also skips the plain engine's expert-kernel
     # check in describe(): the standalone engine's kernels are not that check's subject (NemoChonk's routed
-    # experts are up/down MXFP4 at the 768 latent, with no gate tensor).  tools/reasoning stay False until the
-    # server dialect for this engine is wired (serve/ story); vision waits for the --mmproj story.
+    # experts are up/down MXFP4 at the 768 latent, with no gate tensor).  The server dialect (Mistral v15
+    # template, [TOOL_CALLS], reasoning effort) is wired in serve/; vision waits for the --mmproj story.
     "nemochonk": {
-        "family": "nemochonk-nano-95b", "label": "NemoChonk-Nano-95B", "state": "experimental", "tools": False,
-        "reasoning": False, "vision": False, "draft": False,
+        "family": "nemochonk-nano-95b", "label": "NemoChonk-Nano-95B", "state": "experimental", "tools": True,
+        "reasoning": True, "vision": False, "draft": False,
         "note": "Experimental: runs in the standalone xemaya-nemochonk engine, not the plain engine; the server "
-                "dialect for it is not wired yet and it is not yet checked against a reference on the Arc cards.",
+                "renders the Mistral v15 template with [TOOL_CALLS] tool calls and reasoning effort (checked "
+                "with templates, fixtures and the mock engine without a GPU model run); it is not yet checked "
+                "against a reference on the Arc cards.",
         "exe": "xemaya-nemochonk", "model_arg": "--model", "ctx": 262144,
         "args": ["--gpus", "2", "--gpu-ids", "0,1", "--ctx", "262144", "--kv", "bf16", "--promote", "3",
                  "--expert-profile", "off"],

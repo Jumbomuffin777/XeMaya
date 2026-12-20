@@ -187,7 +187,7 @@ class Describe(unittest.TestCase):
         self.assertEqual(d["files"], 2)
         self.assertEqual(d["context_trained"], 1048576)
         self.assertEqual(d["context_default"], 262144)
-        self.assertEqual(d["capabilities"], {"tools": False, "reasoning": False, "vision": False,
+        self.assertEqual(d["capabilities"], {"tools": True, "reasoning": True, "vision": False,
                                              "streaming": True, "draft": False})
         self.assertNotIn("engram", d)               # no ple keys: the Engram check skips cleanly
         self.assertEqual(d["mtp"]["selected"], str(mtp))
