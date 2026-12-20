@@ -11,6 +11,57 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-20: NemoChonk-Nano-95B-A7B UD-Q8_K_XL in the standalone xemaya-nemochonk engine on B65+B70 (verified, with the tg@3703 caveat)
+
+- **What:** serve Unsloth NemoChonk-Nano-95B-A7B-Preview UD-Q8_K_XL (2 shards) + external MTP Q8_0 head at depth 2,
+  all 14,848 routed experts in VRAM, with Pixtral vision when the mmproj sits beside the model:
+  - Engine: standalone `xemaya-nemochonk` vendored Inkling-style at `third_party/main/strata-nemochonk/` from sheigl
+    Strata `feat/nemochonk-sycl` local head `b28d3f708` (127 files; `UPSTREAM.md` there lists every change), plus the
+    four N1-audit cherry-picks (`08a73449b`, `c93e870c7` direct; `aa4ca3ba0` Gumbel clamp and `f9dc280b4` verify-chunk
+    clamp manual), the GEMV row-invariance fix from `6c43b3b37`, and the XMX-define fix stripping the `intel_gpu_`
+    AOT prefix (N2-Q1). `tools/xemaya/build_nemochonk.sh` builds it AOT `intel_gpu_bmg_g21,intel_gpu_bmg_g31`;
+    `tools/xemaya/release.sh` packs the stripped binary + its 12-lib bundle (455 MiB) as `engine/xemaya-nemochonk`.
+  - Catalog/serve/tokenizer: `FAMILIES["nemochonk"]` (own `exe`, `--model`, ctx 262144, MTP/mmproj discovered in the
+    shard folder or its parent; vision only when an mmproj is found); Tekken/Pixtral/`tekken-num3` in
+    `tools/strata_tokenizer.py`; `serve/nemochonk.py` renders the GGUF Mistral v15 template, streams `[THINK]` /
+    `[TOOL_CALLS]` (reasoning effort is template-only), protects user-typed literals from both tokenizer special
+    classes, and sends per-request pictures to the engine's own encoder (`image=` GEN keys, gated on INFO `images=1`).
+    Generated server configs now carry the house `"log": "<configs>/<id>.engine.log"` key for every family (N9;
+    without it serve sends engine stderr to DEVNULL).
+- **Checked / measured** (dev deploy of `a05af517e`, safety-guarded B65+B70 window; wrapper launcher
+  `run-xemaya-nemochonk-nano-95b-a7b-q8.sh` + `nemo-free-pro-gpus.py` preflight):
+  - Load: 42.75 s cold on first load, **22.48 s warm** (page-cache sensitive; median ≈23.8 s over all N8 loads);
+    placement B65 blocks 0-20 / B70 21-39, `512/512 slots/MoE` both cards, `14848/14848 (100.0%)` experts in VRAM,
+    host-RAM experts 0.00 GiB. Text through serve HTTP at temp 0: `17*23` answered exactly `391`.
+  - Vision on the GPU encoder: `[mmproj] 224x224 -> 71 vision tokens (rms=…, nans=0, gpu)` and
+    `728x1540 -> 1484 vision tokens (…, nans=0, gpu)`, both with coherent replies; no CPU fallback.
+  - Bench vs the Strata SYCL MTP bar (same binary args/files; shipped defaults, steady = 2nd repeat):
+
+    | Cell | Measured | Bar | |
+    |---|---:|---:|---|
+    | prefill @512/@3703/@14855 | 756.90 / 1018.47 / 1024.37 | 753 / 1010 / 1015 | beaten |
+    | decode @512 | 76.79 | 72.0 | beaten |
+    | decode @3703 | 65.05 | 67.1 | **not beaten** |
+    | decode @14855 | 66.41 | 64.1 | beaten |
+
+    Prefill and decode @512/@14855 beat the recorded bar **3/3 steady-state invocations** at every size.
+    Decode @3703 is within demonstrated noise: steady beats in only 1/3 invocations (65.05 / 63.95 / 71.72 vs 67.1,
+    swings tracking MTP acceptance ~62% vs ~75%), and the shipped defaults (`--promote 3`) are recorded **not beaten**
+    on that cell. One recorded `--promote 0` invocation reads beaten at every cell under the record-based definition,
+    but promote is **inert at full 14848/14848 residency** (`pinned_mxfp4_no_host` regardless of threshold): it is not
+    credited as the cause, and the catalog keeps `--promote 3` — do not flip or credit it from this evidence.
+  - Correctness: MTP-vs-base greedy outputs byte-identical on 5/5 prompts (CLI, temp 0); needles exact at both
+    positions (engine prompts 1713 and 4097 tokens, secret `4815162342`). Guard exits 0; journal: no NETDEV WATCHDOG,
+    xe reset/fault, OOM or AER lines.
+- **State:** catalog `verified` on this B65+B70 evidence against the Strata bar, with the tg@3703 caveat above in the
+  family note. Production was not touched: `current/BUILDINFO` md5 unchanged, production llama-swap config unchanged
+  (a proposed XeMaya route is drafted in the plan's N9, for the owner to apply after a production deploy).
+- **Unverified:** the `spir64` fallback build (unbuilt; only the AOT `bmg-g21,g31` build is proven); tool calls
+  through the real GPU engine (the dialect is template/fixture/mock-engine checked, the GPU smoke was text + vision);
+  long-context soaks beyond the bench prompts.
+- **Limits:** serve's `_count_tokens` / context-room check counts one placeholder per image (the expanded count is
+  used in run accounting); `detail: "low"` still reads the full-size image; PDFs are text-only; decode @3703 as above.
+
 ## 2026-12-14: the build with Ubuntu 24.04's xe header (reported in #4, no GPU used)
 
 - **What:** `xe_gpu_from_xe2()` in `src/core/device.cpp` read `drm_xe_gt::ip_ver_major`, which Ubuntu 24.04's
