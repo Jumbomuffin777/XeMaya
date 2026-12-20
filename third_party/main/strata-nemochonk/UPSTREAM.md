@@ -1,0 +1,116 @@
+<!--
+SPDX-FileCopyrightText: 2026 Jumbomuffin777 and the XeMaya contributors
+SPDX-License-Identifier: LGPL-3.0-or-later
+-->
+# strata-nemochonk: upstream Strata's SYCL NemoChonk engine
+
+Source: sheigl's Strata fork, branch `feat/nemochonk-sycl`, local head
+`b28d3f70861aa7580bde8b29ac9f5bac97c72838` ("nemochonk-sycl: move Pixtral CPU loops off the critical
+path"). That head is local-only: the GitHub branch stops at `5b74855a1`, five commits earlier, so
+this copy was taken read-only from the local clone at that commit. MIT (`LICENSE`, "2026 Niko1221 and
+the Strata contributors").
+
+## What is here
+
+Only the files the SYCL `strata-nemochonk` program compiles or includes, at upstream's paths. The
+list came from `engine/src/nemochonk/sycl/CMakeLists.txt` at that commit and the includes of the
+files it compiles. It covers:
+
+- `engine/src/nemochonk/`: the shared host files the SYCL build compiles (`nc_main.cpp`,
+  `nc_cpu_mxfp4.cpp`, `nc_cpu_mxfp4_avx2.cpp`) and the headers they include (`nc_engine.hpp`,
+  `nc_config.hpp`, `nc_gguf.hpp`, `nc_iq_tables.hpp`, `nc_tekken.hpp`, `nc_tekken_unicode.hpp`,
+  `nc_mmproj.hpp`, `nc_sampling.hpp`, `nc_safetensors.hpp`, `nc_http_server.hpp`, `nc_elastic.hpp`,
+  `nc_cpu_mxfp4.hpp`), plus `sycl/` complete (the `nc_engine_sycl.cpp` / `nc_kernels_sycl.cpp`
+  copies, the grouped-XMX kernels, the CUDA-compat and oneMKL-compat headers under `sycl/include/`,
+  and its `CMakeLists.txt`, unchanged);
+- `engine/src/quant/` and `engine/include/strata/quant/`: upstream's `strata_quant` x86 layer
+  (the S_K/SF4/MX8 codecs `nc_cpu_mxfp4` links, and the quant types/tiers), at the upstream paths,
+  with upstream's `UPSTREAM.md` (the tiers are ggml-cpu kernels ported under flavour flags; ggml is
+  MIT, pin llama.cpp `3cf03257f219afbe7334045ff7c6a06ac68c627d`). `sk_codecs.cpp` is vendored
+  because the tier TUs `#include` it; it is not compiled as its own TU. The `arm/` tiers are not
+  vendored (x86 host only);
+- `engine/src/spec/suffix_drafter.cpp` + `engine/include/strata/spec/suffix_drafter.hpp`: the
+  `strata_spec` TU the engine links;
+- `engine/sycl/include/strata/{sycl_queue.hpp, ze_abi.hpp, core/device_lost.hpp}`: what
+  `nc_sycl_compat.hpp` includes;
+- `engine/sycl/include/strata/kernels/dp4a.hpp`: the SYCL spelling of `STRATA_DP4A`, which shadows
+  `engine/include/strata/kernels/dp4a.hpp` in upstream's include order, so the CUDA spelling is not
+  vendored;
+- `engine/sycl/include/dpct/`: Intel's SYCLomatic (DPCT) runtime headers, patched upstream for
+  oneAPI 2026.2 (`entangle`/`chunked_partition` for the removed `get_tangle_group`/
+  `get_fixed_size_group`). Apache-2.0 WITH LLVM-exception (`dpct/LICENSE.TXT`);
+- `engine/src/image/vae/safetensors_lite.hpp`: included by `nc_safetensors.hpp`;
+- `engine/third_party/stb`: `stb_image.h` v2.30, MIT or the Unlicense (`stb/LICENSE`,
+  `stb/UPSTREAM.md`; byte-identical to the copy already vendored for Inkling).
+
+Not vendored, because the SYCL build does not compile or include them: the CUDA/HIP sources
+(`nc_engine.cu`, `nc_kernels.cu`, `nc_kernels.cuh`, `nc_kquant_kernels.cu`, the CUDA
+`CMakeLists.txt`), and `nc_unit_test.cpp` (its only target links the CUDA core; the SYCL
+`CMakeLists.txt` defines no unit-test target). `nc_sk_dispatch.cpp` is also left out: it is the
+CUDA build's S_K dispatcher, and the SYCL build links `engine/src/quant/sk_dispatch.cpp` from
+`strata_quant` instead; compiling both would define the same `strata::quant::sk` symbols twice.
+
+`nc_iq_tables.hpp` is vendored, by build dependency rather than by the exclusion the audit
+preferred: `nc_gguf.hpp` includes it unconditionally and its scalar IQ dequantizers use the
+`iq::` tables, so the SYCL build compiles it through that header. Provenance, recorded because the
+file carries no license line and calls itself "clean-room": the N1 audit found the values
+identical to ggml's codebooks (ggml is MIT; see the quant pin above). The file is vendored
+unchanged from upstream.
+
+## XeMaya's changes
+
+The standalone build is XeMaya's own `CMakeLists.txt` at this folder's root (LGPL-3.0-or-later): it
+provides the `strata_includes` / `strata_spec` / `strata_quant` targets and the SYCL flags upstream
+sets in its full-engine build, then adds the vendored `sycl/CMakeLists.txt` unchanged and puts the
+program at the build root. `strata_spec` compiles `suffix_drafter.cpp` only (the one spec TU this
+engine links; upstream's five-TU library also serves the main engine, which is not vendored here).
+`tools/xemaya/build_nemochonk.sh` drives it.
+
+Four upstream mainline commits (the N1 audit's whole take list; no other mainline commit is taken)
+and one verify-only fix land in five files, each change marked `XeMaya:` in the file. Those five
+files are therefore under LGPL-3.0-or-later AND MIT (see `REUSE.toml`); every other vendored file
+is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception notice):
+
+1. `engine/src/nemochonk/nc_http_server.hpp` — `08a73449b` direct take: an HTTP 400 when
+   `response_format` is passed to `--port` (anything but `"type":"text"`).
+2. `engine/src/nemochonk/nc_tekken.hpp` — `c93e870c7` direct take: `[AVAILABLE_TOOLS]` moves after
+   `[/SYSTEM_PROMPT]`. (The commit's `terminal/serve/nemochonk_dialect.py` twin is serve wiring and
+   belongs to a later story, not to this vendored engine.)
+3. `engine/src/nemochonk/nc_engine.hpp` + `engine/src/nemochonk/sycl/nc_engine_sycl.cpp` —
+   `f9dc280b4`: the `nc_max_verify_drafts()` helper (direct take into `nc_engine.hpp`) and, by
+   manual port at the SYCL copies' matching sites, the `--chunk 1` MTP clamp, the `--lookup`
+   eligibility gate, and the clamped `--lookup` proposal length.
+4. `engine/src/nemochonk/sycl/nc_kernels_sycl.cpp` — `aa4ca3ba0` manual port: the Gumbel sampler's
+   uniform draw is clamped below 1.0 (the top 24-bit draw rounded to exactly 1.0 gave `+inf`).
+5. `engine/src/nemochonk/sycl/nc_kernels_sycl.cpp` — `6c43b3b37` (N1 verify-only) SYCL port, after
+   the mandatory check: a host replica of the two GEMV accumulation orders showed the base
+   `k_bf16_gemv_m` (one FMA chain) differing bitwise from `k_bf16_gemv_m1` (two chains) on 115 of
+   192 rows, and the ported two-chain order matching on all 192. Ported: the two-chain accumulation
+   in `k_bf16_gemv_m`, the small-M launch extended to 8 rows (cases 7/8 and the two
+   `nc_bf16_linear{,_f32}` thresholds), and the one-split-count (`n_splits = 32` for `T <= 8`) in
+   `nc_mqa_attention`'s 256-dim branch. The commit's other two sources have no SYCL copy here
+   (`qlin_act`, `act_relu2` do not exist in the SYCL kernels; the TC-tiled threshold does not
+   apply, `use_tc` is ignored in the SYCL copy).
+
+## Build result (2026-12-19, this host, oneAPI 2026.2)
+
+`tools/xemaya/build_nemochonk.sh` with its default AOT targets
+(`intel_gpu_bmg_g21,intel_gpu_bmg_g31`) builds cleanly and the copy it names `xemaya-nemochonk`
+runs: `--version` prints `strata-nemochonk 0.1.84`, `--help` exits 0, and both work under
+`env -i` (no setvars shell). Unlike Inkling, no IGC/ocloc failure was hit, so the AOT default
+stands; the `spir64` argument form was not built in this story and is recorded as unverified
+(it also leaves the grouped-XMX prefill off: without `STRATA_XMX_SG16`,
+`nc_mxfp4_grouped_xmx` returns false and the engine falls back). No GPU run and no model load were
+made; `--version`/`--help` are the whole check.
+
+An early build attempt failed in the DPCT headers (`get_tangle_group` removed in oneAPI 2026.2)
+and on the CUDA spelling of `dp4a.hpp`; both were missing pieces of the vendoring closure
+(this folder's `dpct/` and the SYCL `dp4a.hpp` above), fixed by vendoring them. No upstream file
+content was edited for the build.
+
+The script bundles beside the binary (`lib/`, 546 MiB total) every direct `DT_NEEDED` library of
+the oneAPI runtime that `ldd` resolves — the eleven `libmkl_*` components the `-qmkl=sequential`
+link names (the loader requires each NEEDED entry present, used or not; the vision path's CPU
+dispatch needs the sequential dispatch libraries among them) plus `libsycl.so.9` — and prepends
+`$ORIGIN/lib` to the binary's RUNPATH, so it starts outside a setvars shell. Full release
+packaging (which may not need the unused MKL components) is a later story's job.
