@@ -80,14 +80,20 @@ FAMILIES = {
         "family": "nemochonk-nano-95b", "label": "NemoChonk-Nano-95B", "state": "verified", "tools": True,
         "reasoning": True, "vision": True, "draft": False,
         "note": "Checked on B65+B70 against the Strata SYCL bar (UD-Q8_K_XL + MTP depth 2): prefill and decode "
-                "@512/@14855 beat the recorded bar 3/3 steady-state invocations; decode @3703 is within demonstrated "
-                "noise (steady 1/3, and the shipped defaults here are recorded not beaten on that cell). --promote 3 "
-                "is inert at full 14848/14848 VRAM residency: it is not credited for any result and must not be "
-                "flipped on this evidence. The server renders the Mistral v15 template with [TOOL_CALLS] and "
-                "reasoning effort (checked with templates, fixtures and the mock engine) and sends image parts to "
-                "the engine's own Pixtral encoder, GPU-checked in N7; limits in STATUS.md.",
+                "@512/@14855 beat the recorded bar 3/3 steady-state invocations; decode @3703 without lookup was "
+                "within demonstrated noise (steady 1/3). Tuning (T1/T3): --lookup 3 adds decode (+19.4/+15.9/+7.0% "
+                "steady @512/@3703/@14855 vs the same-window baseline, but the @3703 headline is inflated by a "
+                "dipped baseline rep — true gain +1..+16%); --chunk 2048 --vram-reserve-gb 0.15 adds prefill "
+                "+20/+18% @3703/@14855 (@512 tie is structural: one chunk either way); the KS64-on-C64 kernel adds "
+                "+3.59% steady @4096 (rep1 -1.91%, mean +0.84% — a steady-only win) and +3.36% @14855 (robust), "
+                "with a pp512 857.94 anomaly not credited. --promote 3 is inert at full 14848/14848 VRAM residency: "
+                "it is not credited for any result and must not be flipped on this evidence. The server renders "
+                "the Mistral v15 template with [TOOL_CALLS] and reasoning effort (checked with templates, fixtures "
+                "and the mock engine) and sends image parts to the engine's own Pixtral encoder, GPU-checked in "
+                "N7; limits and tuning detail in STATUS.md.",
         "exe": "xemaya-nemochonk", "model_arg": "--model", "ctx": 262144,
-        "args": ["--gpus", "2", "--gpu-ids", "0,1", "--ctx", "262144", "--kv", "bf16", "--promote", "3",
+        "args": ["--gpus", "2", "--gpu-ids", "0,1", "--ctx", "262144", "--kv", "bf16", "--lookup", "3",
+                 "--chunk", "2048", "--vram-reserve-gb", "0.15", "--promote", "3",
                  "--expert-profile", "off"],
         "mtp_glob": "mtp-*.gguf", "mtp_arg": "--mtp-gguf", "mtp_args": ["--mtp-depth", "2"],
         "mmproj_glob": "mmproj-*.gguf", "mmproj_arg": "--mmproj"},
