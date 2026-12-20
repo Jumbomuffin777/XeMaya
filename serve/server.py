@@ -4507,6 +4507,9 @@ class Service:
                 for p in written:
                     Path(p).unlink(missing_ok=True)
                 raise ValueError("the prompt and its images do not match")
+            prior_nemo = getattr(self.embeddings, "nemo", None)   # a repeat prompt_ids must not orphan the old files
+            for p in prior_nemo or []:
+                Path(p).unlink(missing_ok=True)
             self.embeddings.nemo = written          # run() sends the paths; prepare()/drop_embeddings() clear them
         elif images:
             if self.vision is None:
@@ -4566,7 +4569,14 @@ class Service:
         prompt; with thinking, Service.run writes it once the thinking is over."""
         self.embeddings.path = None
         self.embeddings.keys = None
-        self.embeddings.nemo = None
+        prior_nemo, self.embeddings.nemo = getattr(self.embeddings, "nemo", None), None
+        # A prepare refused below (the context-room check) has already written this request's nemo picture
+        # files inside prompt_ids, and a retry prepare in the same request (the Responses shown-tools retry,
+        # the truncation-auto loop) must not orphan them when the stash is cleared: unlink them here, exactly
+        # as drop_embeddings() does.  The daemon combined file needs no such step - it is written only after
+        # the checks that refuse, so a refused prepare never leaves one behind.
+        for p in prior_nemo or []:
+            Path(p).unlink(missing_ok=True)
         messages, ids, encoded_ids, encoded = self.prompt_ids(messages, tools, kwargs, force, cancel)
         images = encoded
         ctx = self.engine.max_context

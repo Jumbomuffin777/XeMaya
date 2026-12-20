@@ -579,6 +579,40 @@ class VisionWiring(unittest.TestCase):
                     httpd.shutdown()
                     httpd.server_close()
 
+    def test_retry_prepare_after_ctx_overflow_leaves_no_picture_files(self):
+        """N6-Q1: a prepare refused for context room has already written the nemo picture files (prompt_ids
+        runs before the room check, unlike the daemon combined file, written after it).  The Responses
+        shown-tools retry and the truncation-auto loop prepare again in the same request, so the first
+        attempt's files must be unlinked when the stash is cleared - on a text-only retry, on an image
+        retry, and on a direct repeat of prompt_ids - never orphaned on disk."""
+        engine = CapturingEngine(self.tok, "ok", max_context=CTX)
+        svc = Service(engine, self.tok, ChatTemplate(TEMPLATE))
+        overflow = [{"role": "user", "content": [
+            {"type": "text", "text": "x" * 9000},
+            {"type": "image", "source": data_url(PNG_ONE)}]}]
+        small_image = [{"role": "user", "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image", "source": data_url(PNG_TWO)}]}]
+        for retry in ([{"role": "user", "content": "hi"}], small_image):
+            with self.subTest(retry="image" if retry is small_image else "text"):
+                with self.assertRaises(ValueError):
+                    svc.prepare(overflow, None, {}, 50)
+                first = list(getattr(svc.embeddings, "nemo", None) or [])
+                self.assertTrue(first)                        # the refused prepare did write its files
+                self.assertTrue(all(Path(p).exists() for p in first))
+                svc.prepare(retry, None, {}, 50)              # same request, second prepare
+                svc.drop_embeddings()
+                for p in first:
+                    self.assertFalse(Path(p).exists(), p)     # ... and the first attempt's files are gone
+        # a direct repeat of prompt_ids (no prepare between: the count_tokens shape) must not orphan either
+        svc.prompt_ids(small_image, None, {})
+        first = list(getattr(svc.embeddings, "nemo", None) or [])
+        self.assertTrue(first)
+        svc.prompt_ids(small_image, None, {})
+        for p in first:
+            self.assertFalse(Path(p).exists(), p)
+        svc.drop_embeddings()
+
     def test_assistant_picture_part_is_a_clean_refusal(self):
         """The template writes [IMG] only for user/tool turns: a picture in an assistant turn has no
         placeholder to expand, so it is refused cleanly (a ValueError - the HTTP 400 - before any file is
