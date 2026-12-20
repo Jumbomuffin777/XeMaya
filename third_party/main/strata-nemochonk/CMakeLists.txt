@@ -68,9 +68,15 @@ set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant
 # --- SYCL flags: upstream engine/sycl/CMakeLists.txt essentials ---
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-fsycl;-fsycl-targets=${NEMOCHONK_SYCL_TARGETS};-fsycl-default-sub-group-size=32;-fsycl-device-code-split=per_kernel;-fp-model=precise;-Wno-unused-parameter>")
 add_link_options(-fsycl -fsycl-targets=${NEMOCHONK_SYCL_TARGETS})
-if(NEMOCHONK_SYCL_TARGETS MATCHES "^(bmg|lnl)" AND NOT NEMOCHONK_SYCL_TARGETS MATCHES "spir64")
+# XeMaya: icpx spells the Arc AOT targets intel_gpu_bmg_g21 / intel_gpu_lnl_* while upstream's
+# STRATA_AOT list is unprefixed (bmg-g31, lnl-*); strip the intel_gpu_ prefix from each target so
+# the upstream ^(bmg|lnl) match fires for both spellings (N2-Q1). spir64 never matches, and a
+# list containing spir64 keeps the no-XMX behaviour unchanged.
+string(REGEX REPLACE "intel_gpu_" "" _nemochonk_xmx_targets "${NEMOCHONK_SYCL_TARGETS}")
+if(_nemochonk_xmx_targets MATCHES "^(bmg|lnl)" AND NOT _nemochonk_xmx_targets MATCHES "spir64")
   add_compile_definitions(STRATA_XMX_SG16=1)
 endif()
+unset(_nemochonk_xmx_targets)
 
 # Engine version for NEMOCHONK_VERSION: upstream reads engine/CMakeLists.txt; here it is the project version.
 set(NEMOCHONK_SYCL_VERSION "${PROJECT_VERSION}" CACHE STRING "" FORCE)

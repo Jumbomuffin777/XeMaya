@@ -14,7 +14,8 @@ the Strata contributors").
 
 Only the files the SYCL `strata-nemochonk` program compiles or includes, at upstream's paths. The
 list came from `engine/src/nemochonk/sycl/CMakeLists.txt` at that commit and the includes of the
-files it compiles. It covers:
+files it compiles. The vendored tree is 127 tracked files in total
+(`git ls-files third_party/main/strata-nemochonk`). It covers:
 
 - `engine/src/nemochonk/`: the shared host files the SYCL build compiles (`nc_main.cpp`,
   `nc_cpu_mxfp4.cpp`, `nc_cpu_mxfp4_avx2.cpp`) and the headers they include (`nc_engine.hpp`,
@@ -91,13 +92,25 @@ is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception notice
    `nc_mqa_attention`'s 256-dim branch. The commit's other two sources have no SYCL copy here
    (`qlin_act`, `act_relu2` do not exist in the SYCL kernels; the TC-tiled threshold does not
    apply, `use_tc` is ignored in the SYCL copy).
+6. `CMakeLists.txt` (this folder's root, XeMaya's own standalone project; LGPL-3.0-or-later only,
+   no upstream counterpart at this path) — the `STRATA_XMX_SG16` guard fix (N2-Q1): upstream's
+   condition matches `^(bmg|lnl)`, which never fires for this build's icpx-spelled default
+   targets (`intel_gpu_bmg_g21,intel_gpu_bmg_g31`), so the grouped-XMX prefill compiled to its
+   `return false` stub. The guard now strips the `intel_gpu_` prefix from each target before
+   matching, so both the prefixed (`intel_gpu_bmg_*`/`intel_gpu_lnl_*`) and bare
+   (`bmg-*`/`lnl-*`) spellings define `STRATA_XMX_SG16=1`; `spir64` still never matches. Against
+   the `b28d3f708` archive this root `CMakeLists.txt` is therefore the sixth file that differs
+   from base (the five cherry-pick files above plus this one; `UPSTREAM.md` is the other new
+   XeMaya file).
 
 ## Build result (2026-12-19, this host, oneAPI 2026.2)
 
 `tools/xemaya/build_nemochonk.sh` with its default AOT targets
 (`intel_gpu_bmg_g21,intel_gpu_bmg_g31`) builds cleanly and the copy it names `xemaya-nemochonk`
 runs: `--version` prints `strata-nemochonk 0.1.84`, `--help` exits 0, and both work under
-`env -i` (no setvars shell). Unlike Inkling, no IGC/ocloc failure was hit, so the AOT default
+`env -i` (no setvars shell). The default AOT build defines `STRATA_XMX_SG16=1` (item 6 above;
+`grep -c STRATA_XMX_SG16 build.ninja` > 0 and the XMX kernel symbols are in the binary).
+Unlike Inkling, no IGC/ocloc failure was hit, so the AOT default
 stands; the `spir64` argument form was not built in this story and is recorded as unverified
 (it also leaves the grouped-XMX prefill off: without `STRATA_XMX_SG16`,
 `nc_mxfp4_grouped_xmx` returns false and the engine falls back). No GPU run and no model load were
