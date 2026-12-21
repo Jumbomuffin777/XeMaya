@@ -67,7 +67,13 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
 - **Unverified:** tool calls
   through the real GPU engine (the dialect is template/fixture/mock-engine checked, the GPU smoke was text + vision);
   long-context soaks beyond the bench prompts; the desktop2 B580 verification (three B580 cards censused
-  2026-12-21; the run was not started while a model was loaded on that host).
+  2026-12-21 on a second host — Intel Core i7-11700K 8c/16t, 45 GiB RAM, oneAPI 2026.2: `0000:03:00.0`,
+  `0000:07:00.0`, `0000:0b:00.0`, Battlemage G21; the model files are present there at the same sizes as
+  here). The run was not started on either attempt while models were loaded on that host: the first census
+  found `embeddinggemma-2` ready, and the owner-authorized retry later on 2026-12-21 re-censused
+  `embeddinggemma-2` ready **plus** `muse-glimmer-1.5-30b:q8_0` ready on SYCL0–2 holding all three B580
+  render nodes, so it stopped fail-closed — nothing was unloaded, copied or run there, and the loaded
+  models were left untouched.
 - **Limits:** serve's `_count_tokens` / context-room check counts one placeholder per image (the expanded count is
   used in run accounting); `detail: "low"` still reads the full-size image; PDFs are text-only; decode @3703 as above.
 - **Tuning (2026-12-20):**
