@@ -26,6 +26,36 @@ find_package(Threads REQUIRED)
 set(NEMOCHONK_SYCL_TARGETS "intel_gpu_bmg_g21,intel_gpu_bmg_g31" CACHE STRING
   "SYCL targets for -fsycl-targets (AOT intel_gpu_bmg_g21,intel_gpu_bmg_g31 default; spir64 for JIT)")
 
+# XeMaya: STRATA_SYCL_NO_ONEMKL=ON is the free build. It must actually remove the oneMKL
+# dependency (U3): engine/src/nemochonk/sycl/CMakeLists.txt then compiles
+# cublas_compat_free.cpp (vendored SYCL fallback GEMM, no oneMKL headers or libraries)
+# instead of cublas_compat.cpp, and nc_mmproj.hpp uses its own CPU SGEMM fallback
+# instead of MKL's cblas_sgemm. OFF (default) keeps the upstream oneMKL path unchanged.
+option(STRATA_SYCL_NO_ONEMKL
+  "Build without oneMKL (free mode): use the vendored SYCL fallback GEMM" OFF)
+
+# XeMaya: the floating-point-model flag spelling is compiler-specific. icpx accepts
+# -fp-model=precise and rejects the clang spelling; intel/llvm clang++ does the opposite
+# (it errors with "unknown argument '-fp-model=precise'"). Probe at configure time rather
+# than guessing from the compiler path: the -fp-model probe result also identifies an
+# icpx-like driver for the -qmkl=sequential gate in the sycl/ CMakeLists (icpx production
+# builds keep -fp-model=precise, so their compile flags are unchanged).
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("-fp-model=precise" NEMOCHONK_CXX_ACCEPTS_FP_MODEL)
+if(NEMOCHONK_CXX_ACCEPTS_FP_MODEL)
+  set(NEMOCHONK_FP_MODEL_FLAG "-fp-model=precise")
+  set(NEMOCHONK_COMPILER_IS_ICPX_LIKE ON)
+else()
+  check_cxx_compiler_flag("-ffp-model=precise" NEMOCHONK_CXX_ACCEPTS_FFP_MODEL)
+  if(NOT NEMOCHONK_CXX_ACCEPTS_FFP_MODEL)
+    message(FATAL_ERROR
+      "strata-nemochonk: neither -fp-model=precise (icpx) nor -ffp-model=precise "
+      "(clang++) is accepted by ${CMAKE_CXX_COMPILER}")
+  endif()
+  set(NEMOCHONK_FP_MODEL_FLAG "-ffp-model=precise")
+  set(NEMOCHONK_COMPILER_IS_ICPX_LIKE OFF)
+endif()
+
 # --- strata_includes: upstream engine/sycl/CMakeLists.txt (include dirs only in effect here) ---
 add_library(strata_includes INTERFACE)
 target_include_directories(strata_includes INTERFACE
@@ -66,7 +96,7 @@ set_source_files_properties(${_sq}/src/quant/x86/dot_avx512.cpp ${_sq}/src/quant
   COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
 
 # --- SYCL flags: upstream engine/sycl/CMakeLists.txt essentials ---
-add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-fsycl;-fsycl-targets=${NEMOCHONK_SYCL_TARGETS};-fsycl-default-sub-group-size=32;-fsycl-device-code-split=per_kernel;-fp-model=precise;-Wno-unused-parameter>")
+add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-fsycl;-fsycl-targets=${NEMOCHONK_SYCL_TARGETS};-fsycl-default-sub-group-size=32;-fsycl-device-code-split=per_kernel;${NEMOCHONK_FP_MODEL_FLAG};-Wno-unused-parameter>")
 add_link_options(-fsycl -fsycl-targets=${NEMOCHONK_SYCL_TARGETS})
 # XeMaya: icpx spells the Arc AOT targets intel_gpu_bmg_g21 / intel_gpu_lnl_* while upstream's
 # STRATA_AOT list is unprefixed (bmg-g31, lnl-*); strip the intel_gpu_ prefix from each target so
