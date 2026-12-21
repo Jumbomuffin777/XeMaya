@@ -23,7 +23,7 @@ files it compiles. The vendored tree is 127 tracked files in total
   `nc_mmproj.hpp`, `nc_sampling.hpp`, `nc_safetensors.hpp`, `nc_http_server.hpp`, `nc_elastic.hpp`,
   `nc_cpu_mxfp4.hpp`), plus `sycl/` complete (the `nc_engine_sycl.cpp` / `nc_kernels_sycl.cpp`
   copies, the grouped-XMX kernels, the CUDA-compat and oneMKL-compat headers under `sycl/include/`,
-  and its `CMakeLists.txt`, unchanged);
+  and its `CMakeLists.txt` (changed by XeMaya item 9 below));
 - `engine/src/quant/` and `engine/include/strata/quant/`: upstream's `strata_quant` x86 layer
   (the S_K/SF4/MX8 codecs `nc_cpu_mxfp4` links, and the quant types/tiers), at the upstream paths,
   with upstream's `UPSTREAM.md` (the tiers are ggml-cpu kernels ported under flavour flags; ggml is
@@ -72,7 +72,10 @@ and one verify-only fix land in five files, each change marked `XeMaya:` in the 
 vendored upstream file is XeMaya's own build project (item 6 below), a seventh carries a
 XeMaya-only kernel change (item 7 below, tuning story T3), and item 8 below (P3 promote-arena
 hardening) changes `nc_engine_sycl.cpp` again -- already one of the five, so the count of
-differing files is unchanged at seven. Those seven files are therefore under LGPL-3.0-or-later
+differing files was unchanged at seven. Items 9 and 10 below (U3, 2026-12-21, XeMaya-only) make
+the vendored build compiler-portable (plain intel/llvm clang++ as well as icpx) and add the
+free-mode fallback: three more files differ from the `b28d3f708` base, taking the count to ten.
+Those ten files are therefore under LGPL-3.0-or-later
 AND MIT (see `REUSE.toml`); every other vendored
 file is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception notice):
 
@@ -150,6 +153,37 @@ file is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception n
    skip path, the fallback is logged with `what()`, and the load continues (clean error
    only if the skip-path arena itself fails, or in elastic mode where no skip path
    exists). Catalog `--promote 3` default is unchanged.
+9. `CMakeLists.txt` (root, item 6's file again) + `engine/src/nemochonk/sycl/CMakeLists.txt`
+   (eighth differing file; U3, 2026-12-21, XeMaya-only) -- compiler-portable build flags, no
+   out-of-repo compiler wrapper needed any more. The root probes `-fp-model=precise` with
+   `check_cxx_compiler_flag` at configure time: icpx accepts it (and rejects the clang
+   spelling), intel/llvm clang++ does the opposite ("unknown argument '-fp-model=precise'").
+   icpx keeps `-fp-model=precise` and `-qmkl=sequential` exactly as before (production flags
+   unchanged, verified against the pre-change build.ninja); clang++ gets `-ffp-model=precise`
+   and, in contrib mode, explicit MKL include/library linking (`find_path`/`find_library`
+   over `MKLROOT`/`ONEAPI_ROOT`/`/opt/intel/oneapi` and the compiler's own tree: the
+   `mkl_sycl_blas`/`mkl_sycl_lapack`/`mkl_core`/`mkl_intel_ilp64`/`mkl_sequential` set the old
+   wrapper emulated; configure is FATAL if MKL is missing, never a silent wrong link).
+   The same change makes `STRATA_SYCL_NO_ONEMKL` (declared as a root option here) real:
+   instead of only dropping the `-qmkl` flags it selects the fallback TU of item 10 and
+   defines `NC_SYCL_NO_ONEMKL=1` for the target.
+10. `engine/src/nemochonk/sycl/cublas_compat_free.cpp` (new file, ninth differing file) +
+    `engine/src/nemochonk/nc_mmproj.hpp` (tenth; U3, 2026-12-21, XeMaya-only) -- oneMKL-free
+    fallback for free builds. The API surface actually called is small: `cublasGemmEx`
+    (column-major, `CUBLAS_OP_T`/`OP_N`, BF16/FP16/F32 inputs, BF16/FP16/F32 outputs,
+    `CUBLAS_COMPUTE_32F`, host float alpha/beta) from the linear kernels and the vision
+    encoder, `cublasSgemmStridedBatched` (float, strided batches) from the GDP-WY prefill,
+    and -- the second oneMKL dependency the first survey missed -- MKL's CPU `cblas_sgemm`
+    in `nc_mmproj.hpp`'s CPU vision path (row-major, alpha 1 / beta 0). The new TU implements
+    the first two with a tiled SYCL GEMM (16x16 tiles, 16-wide K slabs in local memory,
+    float accumulation; unsupported dtype combinations return `CUBLAS_STATUS_NOT_SUPPORTED`),
+    and `nc_mmproj.hpp` gains a plain ikj CPU SGEMM behind `NC_SYCL_NO_ONEMKL` (the `<mkl.h>`
+    include is skipped in free mode). Summation order differs from oneMKL's blocked kernels
+    in both fallbacks, so free-mode results are correct to float accumulation error but not
+    bit-identical; the oneMKL path remains the production default. Against the `b28d3f708`
+    archive this takes the differing-file count from seven to ten (the seven above plus
+    `sycl/CMakeLists.txt`, `nc_mmproj.hpp`, and the new `cublas_compat_free.cpp`; `UPSTREAM.md`
+    remains the other new XeMaya file).
 
 ## Build result (2026-12-19, this host, oneAPI 2026.2)
 
@@ -175,3 +209,15 @@ link names (the loader requires each NEEDED entry present, used or not; the visi
 dispatch needs the sequential dispatch libraries among them) plus `libsycl.so.9` — and prepends
 `$ORIGIN/lib` to the binary's RUNPATH, so it starts outside a setvars shell. Full release
 packaging (which may not need the unused MKL components) is a later story's job.
+
+U3 (2026-12-21, compile-only; production GPU still in use, no GPU touched): plain intel/llvm
+clang++ (no wrapper, no setvars) now builds the vendored tree in both modes -- contrib AOT
+(`intel_gpu_bmg_g21,intel_gpu_bmg_g31`) and spir64 exit 0 with `libmkl_sycl_blas` in `ldd`,
+free (`-DSTRATA_SYCL_NO_ONEMKL=ON`) AOT and spir64 exit 0 with zero `libmkl` in `ldd`;
+`--version` prints `strata-nemochonk 0.1.84` in all four (clang++ binaries run with the
+toolchain `lib/` on `LD_LIBRARY_PATH`, since the contrib SYCL runtime is not on the default
+loader path). The icpx production path (`build_nemochonk.sh` default AOT) still exits 0 with
+unchanged `-fp-model=precise`/`-qmkl=sequential` flags. Warning counts under clang++ 23 are
+unchanged from the wrapper builds (contrib AOT 4082 / spir64 2649 `warning:` lines, all
+vendored-code deprecations for U4; free AOT 4064 / spir64 2637, the fallback TU itself
+warning-free). GPU load/smoke of the free fallback remains unverified (later story).

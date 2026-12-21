@@ -8,7 +8,8 @@
 # provides the strata_includes / strata_spec / strata_quant targets and the SYCL compile/link flags
 # (engine/sycl/CMakeLists.txt, engine/cmake/backends/quant.cmake, engine/cmake/backends/cpu.cmake).
 # This file provides the same targets and flags for the vendored subset only, then adds the vendored
-# sycl/CMakeLists.txt unchanged. Deviations from the full upstream build, kept minimal on purpose:
+# sycl/CMakeLists.txt (XeMaya item 9 in UPSTREAM.md: compiler-portable flags + free-mode fallback
+# selection). Deviations from the full upstream build, kept minimal on purpose:
 #   - strata_spec compiles suffix_drafter.cpp only (the one spec TU the nemochonk engine links;
 #     upstream's five-TU lib also serves the main engine, which is not vendored here).
 #   - SYCL targets are passed straight to icpx as -fsycl-targets=<NEMOCHONK_SYCL_TARGETS>
