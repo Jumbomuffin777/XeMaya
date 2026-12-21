@@ -64,16 +64,23 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
   exactly (`4815162342`), exercising the in-tree fallback GEMM on the GPU; the contrib-AOT binary's one-repeat
   spot bench read pp@14855 1227.56 tok/s / tg 73.76 tok/s (a 1-repeat smoke, not a bench claim). No load or
   generation failures in any binary.
+- **Verified on three B580s together (2026-12-21, second host — Intel Core i7-11700K 8c/16t, 45 GiB RAM,
+  oneAPI 2026.2: `0000:03:00.0`, `0000:07:00.0`, `0000:0b:00.0`, Battlemage G21, plus an RTX 3060 unused by
+  the Intel engine):** the contrib AOT, free AOT and contrib spir64 binaries (same U3 clang++ builds) each
+  loaded with all three cards (`--gpu-ids 0,1,2`, shipped args, ctx 262144; 42 GiB available RAM at launch):
+  load 166.66 s / 214.65 s / 198.80 s, identical placement blocks 0-14 / 15-29 / 30-39 with
+  192/169/241 of 512 slots per MoE (5635/14848 experts = 38.0% in VRAM, 28.68 GiB host-RAM experts,
+  promote auto-disabled: projected host arena 46.22 GiB exceeds headroom), and `17*23` answered exactly
+  `391` from all three. Vision (contrib AOT, load 202.04 s): `[mmproj] 224x224 -> 16x16 patches -> 71
+  vision tokens (rms=0.0755, nans=0, cpu=13 thr)` — on this host the encoder ran on the CPU threads, not
+  the GPU — with a coherent description. The free-AOT binary additionally answered the 3426-token needle
+  exactly (`4815162342`). Single-card loads (one attempt per card, same args at ctx 8192) were killed by
+  the 40 GiB memory cap during load on all three cards (kernel cgroup OOM, ~41.8 GiB anon RSS at kill):
+  a single 12 GiB card cannot hold enough experts on a 45 GiB host, which is why the three-card shape is
+  the verified desktop2 configuration.
 - **Unverified:** tool calls
   through the real GPU engine (the dialect is template/fixture/mock-engine checked, the GPU smoke was text + vision);
-  long-context soaks beyond the bench prompts; the desktop2 B580 verification (three B580 cards censused
-  2026-12-21 on a second host — Intel Core i7-11700K 8c/16t, 45 GiB RAM, oneAPI 2026.2: `0000:03:00.0`,
-  `0000:07:00.0`, `0000:0b:00.0`, Battlemage G21; the model files are present there at the same sizes as
-  here). The run was not started on either attempt while models were loaded on that host: the first census
-  found `embeddinggemma-2` ready, and the owner-authorized retry later on 2026-12-21 re-censused
-  `embeddinggemma-2` ready **plus** `muse-glimmer-1.5-30b:q8_0` ready on SYCL0–2 holding all three B580
-  render nodes, so it stopped fail-closed — nothing was unloaded, copied or run there, and the loaded
-  models were left untouched.
+  long-context soaks beyond the bench prompts; Windows.
 - **Limits:** serve's `_count_tokens` / context-room check counts one placeholder per image (the expanded count is
   used in run accounting); `detail: "low"` still reads the full-size image; PDFs are text-only; decode @3703 as above.
 - **Tuning (2026-12-20):**
