@@ -14,7 +14,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>  // XeMaya: std::strtoull for nc_available_ram_bytes (P3)
 #include <cstring>
+#include <limits>  // XeMaya: std::numeric_limits for nc_available_ram_bytes (P3)
+#include <new>  // XeMaya: std::bad_alloc arena fallback (P3)
 #include <filesystem>
 #include <fstream>
 #include <numeric>
@@ -84,6 +87,32 @@ static inline float host_e4m3fn_roundtrip(float x) {
     if (r > 448.0f) r = 448.0f;
     if (r < -448.0f) r = -448.0f;
     return r;
+}
+
+// XeMaya (P3, 2026-12-20): available host RAM in bytes, for the promote-arena
+// hardening decision in the placed expert loaders below. The vendored engine
+// has no existing available-RAM helper (its headroom conventions are VRAM-only:
+// vram_reserve_gib and the chunk Tmax tiers), so this is the one new sysinfo
+// path. Returns SIZE_MAX ("unknown: treat as fits", i.e. no hardening) on
+// _WIN32 (no /proc/meminfo; kept as a treat-as-fits guard, not a Windows sizing
+// port), when /proc/meminfo is unreadable, or when MemAvailable is absent.
+static inline size_t nc_available_ram_bytes() {
+#if defined(_WIN32)
+    return std::numeric_limits<size_t>::max();
+#else
+    std::ifstream f("/proc/meminfo");
+    if (!f) return std::numeric_limits<size_t>::max();
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) != 0) continue;
+        const char* p = line.c_str() + 13;  // strlen("MemAvailable:")
+        char* endp = nullptr;
+        const unsigned long long kb = std::strtoull(p, &endp, 10);
+        if (endp == p) return std::numeric_limits<size_t>::max();
+        return (size_t)(kb * 1024ULL);
+    }
+    return std::numeric_limits<size_t>::max();
+#endif
 }
 
 struct ExpertBytes {
@@ -731,6 +760,11 @@ struct NcEngine::Impl {
     std::string mtp_gguf_bpref;
     ExpertBytes eb;
     size_t max_eb_total = 0;
+    // XeMaya (P3): latched promote-arena hardening decision for this load (see
+    // nc_promote_arena_disabled below). Reset at the start of expert placement
+    // in load(); the first eligible placed loader decides, later loaders reuse.
+    bool promote_arena_checked = false;
+    bool promote_arena_disabled = false;
     std::vector<GpuCtx> gpus;
     std::vector<BlockWeights> blocks;
     std::vector<GdpState> gdp_states;
@@ -1434,6 +1468,46 @@ struct NcEngine::Impl {
         return true;
     }
 
+    // XeMaya (P3): promote-arena hardening decision, shared by both placed
+    // loaders (safetensors below and GGUF further down). With promote > 0 at
+    // partial residency, skip_host_for_vram is false, so every non-peer expert
+    // of every MoE layer is duplicated into that layer's anonymous host arena
+    // (~46 GiB total for Nano-95B/Q8) -- more RAM than spill hosts have, which
+    // aborts the load (desktop2 D1 evidence). Callers gate this on
+    // promote > 0, NOT all-fit-VRAM, and non-elastic, then pass this layer's
+    // would-be arena (the cur_off its sizing loop would produce with
+    // skip_host_for_vram == false). The loaders run once per MoE layer, so the
+    // quantity that must fit in RAM is the projected TOTAL across all MoE
+    // layers (+ MTP when loaded): would-be bytes of this layer times the layer
+    // count (expert geometry is uniform per checkpoint; the safetensors twin
+    // passes its per-slice sum). Headroom convention: no RAM convention exists
+    // in the vendored engine (VRAM-only), so the cap is 75% of available RAM
+    // (MemAvailable), leaving 25% for the rest of the process and the page
+    // cache. The decision is latched per load (promote_arena_checked/disabled,
+    // reset in load()) and logged once with numbers. Returns true when the
+    // caller must flip to the exact promote<=0 branch (skip_host_for_vram).
+    bool nc_promote_arena_disabled(size_t this_layer_arena_bytes, int total_moe_layers) {
+        if (promote_arena_checked) return promote_arena_disabled;
+        const size_t avail = nc_available_ram_bytes();
+        const size_t cap = avail - avail / 4;  // 75% of available
+        const size_t layers = total_moe_layers > 0 ? (size_t)total_moe_layers : 1;
+        size_t projected = this_layer_arena_bytes;
+        if (layers > 1) {
+            projected = (this_layer_arena_bytes > std::numeric_limits<size_t>::max() / layers)
+                            ? std::numeric_limits<size_t>::max()
+                            : this_layer_arena_bytes * layers;
+        }
+        promote_arena_checked = true;
+        promote_arena_disabled = projected > cap;
+        if (promote_arena_disabled) {
+            constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                         "[nc] promote disabled for this load: host arena %.2f GiB > available RAM headroom %.2f GiB (75%% of %.2f GiB available; experts stream from host tier instead)\n",
+                         (double)projected / GiB, (double)cap / GiB, (double)avail / GiB);
+        }
+        return promote_arena_disabled;
+    }
+
     // Zero-duplication placed expert loader:
     // - If ALL MXFP4 experts fit in VRAM (`slots >= mxfp4_count`) OR static mode (`promote_thresh == 0`),
     //   VRAM-pinned MXFP4 experts are streamed straight to VRAM with ZERO duplicate host RAM copy!
@@ -1466,7 +1540,9 @@ struct NcEngine::Impl {
         m.peer_slot_to_expert.assign((size_t)m.peer_vram_slots, -1);
 
         // Permanently pinned if either ALL MXFP4 experts fit in GPU0+Peer VRAM or LRU promotion is disabled (unless elastic!)
-        const bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
+        // XeMaya (P3): non-const -- the arena hardening below may flip this to the
+        // exact promote<=0 branch (skip_host_for_vram) for this load.
+        bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
             ((m.vram_slots + m.peer_vram_slots >= (int)mxfp4_ids.size()) || (promote_thresh <= 0));
         m.pinned_mxfp4_no_host = skip_host_for_vram;
 
@@ -1496,30 +1572,82 @@ struct NcEngine::Impl {
             if (!m.d_peer_expert_pool) return false;
         }
 
-        // Size host RAM arena ONLY for experts that need a host copy!
-        size_t cur_off = 0;
-        for (int e = 0; e < E; ++e) {
-            auto& sl = m.slices[(size_t)e];
-            if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) {
-                sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = 0;
-                continue;
+        // XeMaya (P3): if promote would duplicate all experts into host arenas
+        // whose projected total exceeds available-RAM headroom, treat promote
+        // as 0 for this load (exact promote<=0 branch). Eligible only when
+        // promote > 0, residency is partial (NOT all-fit), and the skip path
+        // exists (non-elastic); at 100% residency this never fires.
+        if (promote_thresh > 0 && g.elastic_exp_vmm.chunks() == 0 &&
+            (m.vram_slots + m.peer_vram_slots < (int)mxfp4_ids.size())) {
+            size_t wouldbe = 0;
+            for (int e = 0; e < E; ++e) {
+                if (in_peer[(size_t)e]) continue;
+                wouldbe = (wouldbe + m.slices[(size_t)e].nbytes + 63u) & ~size_t(63);
             }
-            if (sl.fmt == ExpertFmt::MXFP4) {
-                sl.w1_off = cur_off;
-                sl.s1_off = sl.w1_off + eb.w1_packed;
-                sl.w2_off = sl.s1_off + eb.w1_scale;
-                sl.s2_off = sl.w2_off + eb.w2_packed;
-            } else {
-                auto sc = (sl.fmt == ExpertFmt::S4_K) ? strata::quant::sk::SkCode::S4_K
-                        : (sl.fmt == ExpertFmt::S3_K ? strata::quant::sk::SkCode::S3_K : strata::quant::sk::SkCode::S2_K);
-                size_t w1b = (size_t)I * (size_t)(L / strata::quant::sk::QK_S) * strata::quant::sk::superblock_bytes(sc);
-                sl.w1_off = cur_off;
-                sl.w2_off = cur_off + w1b;
+            const int total_layers = cfg.num_moe_layers + (mtp.loaded ? 1 : 0);
+            if (nc_promote_arena_disabled(wouldbe, total_layers)) {
+                skip_host_for_vram = true;
+                m.pinned_mxfp4_no_host = true;
             }
-            cur_off = (cur_off + sl.nbytes + 63u) & ~size_t(63);
         }
+
+        // Size host RAM arena ONLY for experts that need a host copy!
+        // XeMaya (P3): lambda so the bad_alloc fallback below can re-size the
+        // arena with skip_host_for_vram flipped (offsets are fully rewritten).
+        auto size_host_arena = [&](bool skip) -> size_t {
+            size_t off = 0;
+            for (int e = 0; e < E; ++e) {
+                auto& sl = m.slices[(size_t)e];
+                if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip)) {
+                    sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = 0;
+                    continue;
+                }
+                if (sl.fmt == ExpertFmt::MXFP4) {
+                    sl.w1_off = off;
+                    sl.s1_off = sl.w1_off + eb.w1_packed;
+                    sl.w2_off = sl.s1_off + eb.w1_scale;
+                    sl.s2_off = sl.w2_off + eb.w2_packed;
+                } else {
+                    auto sc = (sl.fmt == ExpertFmt::S4_K) ? strata::quant::sk::SkCode::S4_K
+                            : (sl.fmt == ExpertFmt::S3_K ? strata::quant::sk::SkCode::S3_K : strata::quant::sk::SkCode::S2_K);
+                    size_t w1b = (size_t)I * (size_t)(L / strata::quant::sk::QK_S) * strata::quant::sk::superblock_bytes(sc);
+                    sl.w1_off = off;
+                    sl.w2_off = off + w1b;
+                }
+                off = (off + sl.nbytes + 63u) & ~size_t(63);
+            }
+            return off;
+        };
+        size_t cur_off = size_host_arena(skip_host_for_vram);
         m.host_arena_bytes = cur_off;
-        if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        try {
+            if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        } catch (const std::bad_alloc& ex) {
+            // XeMaya (P3): never abort the load on arena allocation failure when
+            // the skip path is available -- free partial state, flip to the
+            // promote<=0 branch, re-size to non-resident experts only, retry.
+            if (g.elastic_exp_vmm.chunks() != 0) {
+                err = std::string("host expert arena allocation failed (elastic mode, no skip fallback): ") + ex.what();
+                return false;
+            }
+            constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                         "[nc] promote disabled for this load: host arena allocation failed (%.2f GiB, %s); experts stream from host tier instead\n",
+                         (double)cur_off / GiB, ex.what());
+            m.host_arena.reset();
+            skip_host_for_vram = true;
+            m.pinned_mxfp4_no_host = true;
+            promote_arena_checked = true;
+            promote_arena_disabled = true;
+            cur_off = size_host_arena(true);
+            m.host_arena_bytes = cur_off;
+            try {
+                if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+            } catch (const std::bad_alloc& ex2) {
+                err = std::string("host expert arena allocation failed even on the skip path: ") + ex2.what();
+                return false;
+            }
+        }
 
         // Load host-resident experts in parallel
         const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
@@ -2154,7 +2282,9 @@ struct NcEngine::Impl {
         m.peer_expert_to_slot.assign((size_t)E, -1);
         m.peer_slot_to_expert.assign((size_t)m.peer_vram_slots, -1);
 
-        const bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
+        // XeMaya (P3): non-const -- the arena hardening below may flip this to the
+        // exact promote<=0 branch (skip_host_for_vram) for this load.
+        bool skip_host_for_vram = (g.elastic_exp_vmm.chunks() == 0) &&
             ((m.vram_slots + m.peer_vram_slots >= E) || (promote_thresh <= 0));
         m.pinned_mxfp4_no_host = skip_host_for_vram;
 
@@ -2184,21 +2314,73 @@ struct NcEngine::Impl {
             if (!m.d_peer_expert_pool) return false;
         }
 
-        size_t cur_off = 0;
-        for (int e = 0; e < E; ++e) {
-            auto& sl = m.slices[(size_t)e];
-            if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) {
-                sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = 0;
-                continue;
+        // XeMaya (P3): if promote would duplicate all experts into host arenas
+        // whose projected total exceeds available-RAM headroom, treat promote
+        // as 0 for this load (exact promote<=0 branch). Eligible only when
+        // promote > 0, residency is partial (NOT all-fit), and the skip path
+        // exists (non-elastic); at 100% residency this never fires.
+        if (promote_thresh > 0 && g.elastic_exp_vmm.chunks() == 0 &&
+            (m.vram_slots + m.peer_vram_slots < E)) {
+            size_t wouldbe = 0;
+            for (int e = 0; e < E; ++e) {
+                if (in_peer[(size_t)e]) continue;
+                wouldbe = (wouldbe + m.eb.total() + 63u) & ~size_t(63);
             }
-            sl.w1_off = cur_off;
-            sl.s1_off = cur_off + m.eb.w1_packed;
-            sl.w2_off = cur_off + m.eb.w1_packed + m.eb.w1_scale;
-            sl.s2_off = cur_off + m.eb.w1_packed + m.eb.w1_scale + m.eb.w2_packed;
-            cur_off = (cur_off + m.eb.total() + 63u) & ~size_t(63);
+            const int total_layers = cfg.num_moe_layers + (mtp.loaded ? 1 : 0);
+            if (nc_promote_arena_disabled(wouldbe, total_layers)) {
+                skip_host_for_vram = true;
+                m.pinned_mxfp4_no_host = true;
+            }
         }
+
+        // XeMaya (P3): lambda so the bad_alloc fallback below can re-size the
+        // arena with skip_host_for_vram flipped (offsets are fully rewritten).
+        auto size_host_arena = [&](bool skip) -> size_t {
+            size_t off = 0;
+            for (int e = 0; e < E; ++e) {
+                auto& sl = m.slices[(size_t)e];
+                if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip)) {
+                    sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = 0;
+                    continue;
+                }
+                sl.w1_off = off;
+                sl.s1_off = off + m.eb.w1_packed;
+                sl.w2_off = off + m.eb.w1_packed + m.eb.w1_scale;
+                sl.s2_off = off + m.eb.w1_packed + m.eb.w1_scale + m.eb.w2_packed;
+                off = (off + m.eb.total() + 63u) & ~size_t(63);
+            }
+            return off;
+        };
+        size_t cur_off = size_host_arena(skip_host_for_vram);
         m.host_arena_bytes = cur_off;
-        if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        try {
+            if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        } catch (const std::bad_alloc& ex) {
+            // XeMaya (P3): never abort the load on arena allocation failure when
+            // the skip path is available -- free partial state, flip to the
+            // promote<=0 branch, re-size to non-resident experts only, retry.
+            if (g.elastic_exp_vmm.chunks() != 0) {
+                err = std::string("host expert arena allocation failed (elastic mode, no skip fallback): ") + ex.what();
+                return false;
+            }
+            constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                         "[nc] promote disabled for this load: host arena allocation failed (%.2f GiB, %s); experts stream from host tier instead\n",
+                         (double)cur_off / GiB, ex.what());
+            m.host_arena.reset();
+            skip_host_for_vram = true;
+            m.pinned_mxfp4_no_host = true;
+            promote_arena_checked = true;
+            promote_arena_disabled = true;
+            cur_off = size_host_arena(true);
+            m.host_arena_bytes = cur_off;
+            try {
+                if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+            } catch (const std::bad_alloc& ex2) {
+                err = std::string("host expert arena allocation failed even on the skip path: ") + ex2.what();
+                return false;
+            }
+        }
 
         const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
         if (cur_off > 0) {
@@ -4636,6 +4818,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     int total_vram_exp = 0;
     int total_peer_exp = 0;
     int total_moe_exp = cfg_.num_moe_layers * cfg_.num_experts + (impl_->mtp.loaded ? cfg_.num_experts : 0);
+    // XeMaya (P3): fresh promote-arena hardening decision for this load; the
+    // first eligible placed loader latches it (see nc_promote_arena_disabled).
+    impl_->promote_arena_checked = false;
+    impl_->promote_arena_disabled = false;
     std::vector<int> blk_moe_idx(impl_->blocks.size(), -1);
     {
         int mi = 0;

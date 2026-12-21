@@ -69,8 +69,11 @@ engine links; upstream's five-TU library also serves the main engine, which is n
 
 Four upstream mainline commits (the N1 audit's whole take list; no other mainline commit is taken)
 and one verify-only fix land in five files, each change marked `XeMaya:` in the file. A sixth
-vendored upstream file carries a XeMaya-only kernel change (item 7 below, tuning story T3). Those
-six files are therefore under LGPL-3.0-or-later AND MIT (see `REUSE.toml`); every other vendored
+vendored upstream file is XeMaya's own build project (item 6 below), a seventh carries a
+XeMaya-only kernel change (item 7 below, tuning story T3), and item 8 below (P3 promote-arena
+hardening) changes `nc_engine_sycl.cpp` again -- already one of the five, so the count of
+differing files is unchanged at seven. Those seven files are therefore under LGPL-3.0-or-later
+AND MIT (see `REUSE.toml`); every other vendored
 file is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception notice):
 
 1. `engine/src/nemochonk/nc_http_server.hpp` — `08a73449b` direct take: an HTTP 400 when
@@ -127,6 +130,26 @@ file is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception n
    `CMakeLists.txt`, and this one; `UPSTREAM.md` is the other new XeMaya file). The file was
    byte-identical to the vendored base before this change (verified against the vendor
    commit's copy).
+8. `engine/src/nemochonk/sycl/nc_engine_sycl.cpp` — P3 promote-arena hardening (2026-12-20,
+   XeMaya-only, no upstream commit; same file as item 3, so the differing-file count stays
+   at seven): with `--promote > 0` at partial VRAM residency, `skip_host_for_vram` is false
+   and every non-peer expert of every MoE layer is duplicated into that layer's anonymous
+   host arena (~46 GiB total for Nano-95B) -- more RAM than spill hosts have, which aborted
+   loads on the 45 GiB desktop2 (D1 evidence; `--promote 0` loads there in ~135 s). Both
+   placed loaders (safetensors `load_moe_experts_placed` and GGUF
+   `gguf_load_moe_experts_placed`) now, before arena sizing, project the total arena
+   (this layer's would-be `cur_off` with `skip_host_for_vram == false`, times
+   `num_moe_layers` + MTP when loaded) and compare it against 75% of MemAvailable
+   (`nc_available_ram_bytes`, the one new sysinfo path; the engine had no RAM helper --
+   its headroom conventions are VRAM-only -- and `_WIN32`/unknown reads treat as fits).
+   On excess the load takes the exact `promote <= 0` branch (`skip_host_for_vram` +
+   `pinned_mxfp4_no_host`) and logs one `[nc]` line with the GiB numbers; the decision
+   is latched per load, never fires at 100% residency (all-fit gate), and placement is
+   otherwise unchanged. Arena allocation is also wrapped in `try/catch (std::bad_alloc)`
+   in both loaders: on failure the partial arena is freed, offsets are re-sized for the
+   skip path, the fallback is logged with `what()`, and the load continues (clean error
+   only if the skip-path arena itself fails, or in elastic mode where no skip path
+   exists). Catalog `--promote 3` default is unchanged.
 
 ## Build result (2026-12-19, this host, oneAPI 2026.2)
 
