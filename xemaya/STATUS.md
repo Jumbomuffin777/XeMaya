@@ -54,9 +54,20 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
     xe reset/fault, OOM or AER lines.
 - **State:** catalog `verified` on this B65+B70 evidence against the Strata bar, with the tg@3703 caveat above in the
   family note.
-- **Unverified:** the `spir64` fallback build (compiles (U1/U3), GPU load unverified pending); tool calls
+- **Verified per mode (2026-12-21, B65 `0000:09:00.0` + B70 `0000:0d:00.0`; Ryzen 9 5950X 16c/32t, 125 GiB RAM):**
+  the clang++ builds of the standalone engine — contrib AOT (`intel_gpu_bmg_g21,intel_gpu_bmg_g31`), contrib
+  spir64, free AOT and free spir64 — each passed a load-and-chat smoke with the shipped args (ctx 262144,
+  chunk 2048): load 21.7–22.2 s, placement B65 blocks 0-20 / B70 21-39 with `14848/14848 (100.0%)` experts in
+  VRAM on either card pair, and `17*23` answered exactly `391` from all four binaries. Vision on each binary:
+  `[mmproj] 224x224 -> 16x16 patches -> 71 vision tokens (rms=0.0750–0.0752, nans=0, gpu)` with a coherent
+  description. The free-AOT binary additionally answered a needle (3426-token prompt, secret near the start)
+  exactly (`4815162342`), exercising the in-tree fallback GEMM on the GPU; the contrib-AOT binary's one-repeat
+  spot bench read pp@14855 1227.56 tok/s / tg 73.76 tok/s (a 1-repeat smoke, not a bench claim). No load or
+  generation failures in any binary.
+- **Unverified:** tool calls
   through the real GPU engine (the dialect is template/fixture/mock-engine checked, the GPU smoke was text + vision);
-  long-context soaks beyond the bench prompts.
+  long-context soaks beyond the bench prompts; the desktop2 B580 verification (three B580 cards censused
+  2026-12-21; the run was not started while a model was loaded on that host).
 - **Limits:** serve's `_count_tokens` / context-room check counts one placeholder per image (the expanded count is
   used in run accounting); `detail: "low"` still reads the full-size image; PDFs are text-only; decode @3703 as above.
 - **Tuning (2026-12-20):**
