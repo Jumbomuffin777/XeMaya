@@ -18,7 +18,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-#if defined(NEMOCHONK_SYCL)
+// XeMaya: free mode (NC_SYCL_NO_ONEMKL, set by STRATA_SYCL_NO_ONEMKL=ON) must not
+// include oneMKL headers; cpu_sgemm_rm() below falls back to a plain CPU loop.
+#if defined(NEMOCHONK_SYCL) && !defined(NC_SYCL_NO_ONEMKL)
 #include <mkl.h>
 #endif
 
@@ -834,18 +836,43 @@ private:
         });
     }
 
+    // XeMaya: row-major SGEMM with alpha=1, beta=0 (every mmproj CPU call site).
+    // Contrib builds keep MKL's cblas_sgemm; free builds (NC_SYCL_NO_ONEMKL) use
+    // the plain ikj loop below -- sequential-k float accumulation, so results
+    // differ from MKL's blocked order by accumulation error, not bit-exactly.
+    static void cpu_sgemm_rm(bool trans_b, int M, int N, int K,
+                             const float* A, int lda, const float* B, int ldb,
+                             float* C, int ldc) {
+#if defined(NC_SYCL_NO_ONEMKL)
+        for (int i = 0; i < M; ++i) {
+            float* crow = C + (size_t)i * ldc;
+            for (int j = 0; j < N; ++j) crow[j] = 0.0f;
+            const float* arow = A + (size_t)i * lda;
+            for (int kk = 0; kk < K; ++kk) {
+                const float a = arow[kk];
+                if (trans_b) {
+                    for (int j = 0; j < N; ++j) crow[j] += a * B[(size_t)j * ldb + kk];
+                } else {
+                    const float* brow = B + (size_t)kk * ldb;
+                    for (int j = 0; j < N; ++j) crow[j] += a * brow[j];
+                }
+            }
+        }
+#else
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, trans_b ? CblasTrans : CblasNoTrans,
+                    M, N, K, 1.0f, A, lda, B, ldb, 0.0f, C, ldc);
+#endif
+    }
+
     // Row-major C = A * B^T, A[M, K] (lda), B[N, K] (ldb), C[M, N] (ldc).
-    // Splits M across the host threads and runs oneMKL's sequential CPU SGEMM in each.
+    // Splits M across the host threads and runs the CPU SGEMM in each slice.
     void cpu_gemm_nt(int M, int N, int K, const float* A, int lda,
                      const float* B, int ldb, float* C, int ldc) const {
         if (M <= 0 || N <= 0 || K <= 0) return;
         cpu_parallel_rows(M, [&](int r0, int r1) {
-            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                        r1 - r0, N, K, 1.0f,
-                        A + (size_t)r0 * lda, lda,
-                        B, ldb,
-                        0.0f,
-                        C + (size_t)r0 * ldc, ldc);
+            cpu_sgemm_rm(true, r1 - r0, N, K,
+                         A + (size_t)r0 * lda, lda, B, ldb,
+                         C + (size_t)r0 * ldc, ldc);
         });
     }
 
@@ -966,8 +993,7 @@ private:
                     for (int h = h0; h < h1; ++h) {
                         const float* qh = q.data() + (size_t)h * hd;
                         const float* kh = k.data() + (size_t)h * hd;
-                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                                    N, N, hd, 1.0f, qh, H, kh, H, 0.0f, scores, N);
+                        cpu_sgemm_rm(true, N, N, hd, qh, H, kh, H, scores, N);
                         for (int r = 0; r < N; ++r) {
                             float* rowp = scores + (size_t)r * N;
                             float mx = -1e30f;
@@ -987,8 +1013,7 @@ private:
                         }
                         const float* vh = v.data() + (size_t)h * hd;
                         float* oh = attn_out.data() + (size_t)h * hd;
-                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                                    N, hd, N, 1.0f, scores, N, vh, H, 0.0f, oh, H);
+                        cpu_sgemm_rm(false, N, hd, N, scores, N, vh, H, oh, H);
                     }
                 });
             }

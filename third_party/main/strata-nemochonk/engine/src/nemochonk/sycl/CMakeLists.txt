@@ -13,11 +13,21 @@ if(NOT NEMOCHONK_SYCL_VERSION)
   set(NEMOCHONK_SYCL_VERSION "0.1.83")
 endif()
 
+# XeMaya: free mode (STRATA_SYCL_NO_ONEMKL=ON, declared in the root CMakeLists)
+# compiles the vendored fallback GEMM TU instead of the oneMKL cublas_compat.cpp,
+# so the free build needs no oneMKL headers or libraries anywhere (the flag-only
+# behaviour this replaces left the unconditional oneMKL TU in place).
+if(STRATA_SYCL_NO_ONEMKL)
+  set(_nc_cublas_src cublas_compat_free.cpp)
+else()
+  set(_nc_cublas_src cublas_compat.cpp)
+endif()
+
 add_executable(strata-nemochonk
   ${_nc_root}/nc_main.cpp
   nc_engine_sycl.cpp
   nc_kernels_sycl.cpp
-  cublas_compat.cpp
+  ${_nc_cublas_src}
   nc_kquant_stubs.cpp
   nc_f32_linear_sycl.cpp
   nc_mxfp4_xmx_sycl.cpp
@@ -29,6 +39,10 @@ target_compile_definitions(strata-nemochonk PRIVATE
   STRATA_USE_SYCL=1
   NC_HAVE_AVX2_TU=1
   NEMOCHONK_VERSION="${NEMOCHONK_SYCL_VERSION}")
+if(STRATA_SYCL_NO_ONEMKL)
+  # XeMaya: also switches nc_mmproj.hpp's CPU path off <mkl.h>/cblas_sgemm.
+  target_compile_definitions(strata-nemochonk PRIVATE NC_SYCL_NO_ONEMKL=1)
+endif()
 target_include_directories(strata-nemochonk BEFORE PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}"
