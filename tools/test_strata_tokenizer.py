@@ -393,6 +393,75 @@ class Qwen4Pre(unittest.TestCase):
         self.assertEqual(t.encode("<|im_start|>assistant\n<think>", parse_special=True), [248045, 74455, 198, 248068])
 
 
+class TekkenPre(unittest.TestCase):
+    """Mistral Tekken (Pixtral / NemoChonk): `tokenizer.ggml.pre` = tekken / pixtral / tekken-num3, the
+    case-split arms with ignore_merges (Strata 37a13e4d0); num3 groups digits right-aligned in threes."""
+
+    def test_pre_types(self):
+        self.assertTrue(ST.PRE_TYPES["tekken-num3"][1])
+        self.assertTrue(ST.PRE_TYPES["tekken"][1])
+        self.assertEqual(ST.PRE_TYPES["pixtral"][0], ST.PRE_TYPES["tekken"][0])
+        self.assertNotEqual(ST.PRE_TYPES["tekken-num3"][0], ST.PRE_TYPES["tekken"][0])
+        self.assertEqual(ST.TEKKEN_NUM3_PATTERN.count(r"\p{N}{1,3}"), 1)
+
+    def test_num3_groups_digits_right_aligned_in_threes(self):
+        find = ST.compile_pre(ST.TEKKEN_NUM3_PATTERN).findall
+        self.assertEqual(find("1234567"), ["1", "234", "567"])
+        self.assertEqual(find("123456"), ["123", "456"])
+        self.assertEqual(find("12345678"), ["12", "345", "678"])
+        self.assertEqual(find("1234567890123"), ["1", "234", "567", "890", "123"])
+        self.assertEqual(find("12"), ["12"])
+        self.assertEqual(find("1"), ["1"])
+        self.assertEqual(find("price 1234567 won"), ["price", " ", "1", "234", "567", " won"])
+
+    def test_tekken_takes_digits_one_by_one(self):
+        find = ST.compile_pre(ST.TEKKEN_PATTERN).findall
+        self.assertEqual(find("1234"), ["1", "2", "3", "4"])
+        self.assertEqual(find("12"), ["1", "2"])
+
+    def test_case_split_arms(self):
+        find = ST.compile_pre(ST.TEKKEN_NUM3_PATTERN).findall
+        self.assertEqual(find("Hello WORLD hello"), ["Hello", " WORLD", " hello"])
+        self.assertEqual(find("helloWorld"), ["hello", "World"])
+        self.assertEqual(find("MiXeD_CaSe and-dash"),
+                         ["Mi", "Xe", "D", "_Ca", "Se", " and", "-dash"])
+
+    def test_a_piece_that_is_a_token_is_taken_whole(self):
+        # ignore_merges: the piece "the" is its own token here, taken whole instead of three byte tokens
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)] + ["the"]
+        tekken = ST.Tokenizer(tokens, [], pre="tekken-num3")
+        self.assertEqual(tekken.encode("the"), [256])
+        plain = ST.Tokenizer(tokens, [], pre="qwen35")
+        self.assertEqual(plain.encode("the"), [plain.ids[ST.BYTE_TO_UNICODE[b]] for b in b"the"])
+        for s in ("Hello, world!", "1234567890123", "MiXeD_CaSe", "café 日本語 🙂\r\n",
+                  "def f(x):\n\treturn x  # comment\n"):
+            self.assertEqual(tekken.decode(tekken.encode(s), errors="strict"), s, repr(s))
+
+    def test_hf_regex_classifies_as_tekken_num3(self):
+        self.assertEqual(ST.Tokenizer._hf_pre(ST.TEKKEN_NUM3_PATTERN, True), "tekken-num3")
+        # tekken and pixtral are one pattern under two names (the classifier returns the first name)
+        self.assertIn(ST.Tokenizer._hf_pre(ST.TEKKEN_PATTERN, True), ("tekken", "pixtral"))
+
+    def test_unknown_tekken_shape_is_refused(self):
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
+        with self.assertRaisesRegex(ValueError, "not supported"):
+            ST.Tokenizer(tokens, [], pre="tekken-num4")
+
+    def test_from_dir_reads_the_declared_pre(self):
+        import tempfile
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)] + ["ab"]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(tokens)}), encoding="utf-8")
+            (p / "merges.txt").write_text("a b", encoding="utf-8")
+            (p / "token_type.json").write_text(json.dumps([1] * len(tokens)), encoding="utf-8")
+            (p / "tokenizer.json").write_text(json.dumps({"model": "gpt2", "pre": "tekken-num3",
+                                                           "special_ids": {"bos": 1, "eos": 2}}), encoding="utf-8")
+            t = ST.Tokenizer.from_dir(p)
+            self.assertEqual(t.pre, "tekken-num3")
+            self.assertEqual(t.decode(t.encode("abc1234567"), errors="strict"), "abc1234567")
+
+
 class PieceCache(unittest.TestCase):
     def test_same_ids_cold_warm_and_off(self):
         rng = random.Random(7)

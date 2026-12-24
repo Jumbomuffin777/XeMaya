@@ -11,6 +11,117 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-20: NemoChonk-Nano-95B-A7B UD-Q8_K_XL in the standalone xemaya-nemochonk engine on B65+B70 (verified, with the tg@3703 caveat)
+
+- **What:** serve Unsloth NemoChonk-Nano-95B-A7B-Preview UD-Q8_K_XL (2 shards) + external MTP Q8_0 head at depth 2,
+  all 14,848 routed experts in VRAM, with Pixtral vision when the mmproj sits beside the model:
+  - Engine: standalone `xemaya-nemochonk` vendored Inkling-style at `third_party/main/strata-nemochonk/` from sheigl
+    Strata `feat/nemochonk-sycl` head `b28d3f708` (sheigl/Strata, pushed; 127 files; `UPSTREAM.md` there lists every change), plus the
+    four cherry-picks (`08a73449b`, `c93e870c7` direct; `aa4ca3ba0` Gumbel clamp and `f9dc280b4` verify-chunk
+    clamp manual), the GEMV row-invariance fix from `6c43b3b37`, and the XMX-define fix stripping the `intel_gpu_`
+    AOT prefix. `tools/xemaya/build_nemochonk.sh` builds it AOT `intel_gpu_bmg_g21,intel_gpu_bmg_g31`;
+    the engine is built separately via that script and is not part of the release tarball.
+  - Catalog/serve/tokenizer: `FAMILIES["nemochonk"]` (own `exe`, `--model`, ctx 262144, MTP/mmproj discovered in the
+    shard folder or its parent; vision only when an mmproj is found); Tekken/Pixtral/`tekken-num3` in
+    `tools/strata_tokenizer.py`; `serve/nemochonk.py` renders the GGUF Mistral v15 template, streams `[THINK]` /
+    `[TOOL_CALLS]` (reasoning effort is template-only), protects user-typed literals from both tokenizer special
+    classes, and sends per-request pictures to the engine's own encoder (`image=` GEN keys, gated on INFO `images=1`).
+    Generated server configs now carry the house `"log": "<configs>/<id>.engine.log"` key
+    for every family (without it serve sends engine stderr to DEVNULL).
+- **Checked / measured** (safety-guarded B65+B70 window):
+  - Load: 42.75 s cold on first load, **22.48 s warm** (page-cache sensitive; median ≈23.8 s over all loads);
+    placement B65 blocks 0-20 / B70 21-39, `512/512 slots/MoE` both cards, `14848/14848 (100.0%)` experts in VRAM,
+    host-RAM experts 0.00 GiB. Text through serve HTTP at temp 0: `17*23` answered exactly `391`.
+  - Vision on the GPU encoder: `[mmproj] 224x224 -> 71 vision tokens (rms=…, nans=0, gpu)` and
+    `728x1540 -> 1484 vision tokens (…, nans=0, gpu)`, both with coherent replies; no CPU fallback.
+  - Bench vs the Strata SYCL MTP bar (same binary args/files; shipped defaults, steady = 2nd repeat):
+
+    | Cell | Measured | Bar | |
+    |---|---:|---:|---|
+    | prefill @512/@3703/@14855 | 756.90 / 1018.47 / 1024.37 | 753 / 1010 / 1015 | beaten |
+    | decode @512 | 76.79 | 72.0 | beaten |
+    | decode @3703 | 65.05 | 67.1 | **not beaten** |
+    | decode @14855 | 66.41 | 64.1 | beaten |
+
+    Prefill and decode @512/@14855 beat the recorded bar **3/3 steady-state invocations** at every size.
+    Decode @3703 is within demonstrated noise: steady beats in only 1/3 invocations (65.05 / 63.95 / 71.72 vs 67.1,
+    swings tracking MTP acceptance ~62% vs ~75%), and the shipped defaults (`--promote 3`) are recorded **not beaten**
+    on that cell. One recorded `--promote 0` invocation reads beaten at every cell under the record-based definition,
+    but promote is **inert at full 14848/14848 residency** (`pinned_mxfp4_no_host` regardless of threshold): it is not
+    credited as the cause, and the catalog keeps `--promote 3` — do not flip or credit it from this evidence.
+  - Correctness: MTP-vs-base greedy outputs byte-identical on 5/5 prompts (CLI, temp 0); needles exact at both
+    positions (engine prompts 1713 and 4097 tokens, secret `4815162342`). Guard exits 0; journal: no NETDEV WATCHDOG,
+    xe reset/fault, OOM or AER lines.
+- **State:** catalog `verified` on this B65+B70 evidence against the Strata bar, with the tg@3703 caveat above in the
+  family note.
+- **Verified per mode (2026-12-21, B65 `0000:09:00.0` + B70 `0000:0d:00.0`; Ryzen 9 5950X 16c/32t, 125 GiB RAM):**
+  the clang++ builds of the standalone engine — contrib AOT (`intel_gpu_bmg_g21,intel_gpu_bmg_g31`), contrib
+  spir64, free AOT and free spir64 — each passed a load-and-chat smoke with the shipped args (ctx 262144,
+  chunk 2048): load 21.7–22.2 s, placement B65 blocks 0-20 / B70 21-39 with `14848/14848 (100.0%)` experts in
+  VRAM on either card pair, and `17*23` answered exactly `391` from all four binaries. Vision on each binary:
+  `[mmproj] 224x224 -> 16x16 patches -> 71 vision tokens (rms=0.0750–0.0752, nans=0, gpu)` with a coherent
+  description. The free-AOT binary additionally answered a needle (3426-token prompt, secret near the start)
+  exactly (`4815162342`), exercising the in-tree fallback GEMM on the GPU; the contrib-AOT binary's one-repeat
+  spot bench read pp@14855 1227.56 tok/s / tg 73.76 tok/s (a 1-repeat smoke, not a bench claim). No load or
+  generation failures in any binary.
+- **Verified on three B580s together (2026-12-21, second host — Intel Core i7-11700K 8c/16t, 45 GiB RAM,
+  oneAPI 2026.2: `0000:03:00.0`, `0000:07:00.0`, `0000:0b:00.0`, Battlemage G21, plus an RTX 3060 unused by
+  the Intel engine):** the contrib AOT, free AOT and contrib spir64 binaries (same U3 clang++ builds) each
+  loaded with all three cards (`--gpu-ids 0,1,2`, shipped args, ctx 262144; 42 GiB available RAM at launch):
+  load 166.66 s / 214.65 s / 198.80 s, identical placement blocks 0-14 / 15-29 / 30-39 with
+  192/169/241 of 512 slots per MoE (5635/14848 experts = 38.0% in VRAM, 28.68 GiB host-RAM experts,
+  promote auto-disabled: projected host arena 46.22 GiB exceeds headroom), and `17*23` answered exactly
+  `391` from all three. Vision (contrib AOT, load 202.04 s): `[mmproj] 224x224 -> 16x16 patches -> 71
+  vision tokens (rms=0.0755, nans=0, cpu=13 thr)` — on this host the encoder ran on the CPU threads, not
+  the GPU — with a coherent description. The free-AOT binary additionally answered the 3426-token needle
+  exactly (`4815162342`). Single-card loads (one attempt per card, same args at ctx 8192) were killed by
+  the 40 GiB memory cap during load on all three cards (kernel cgroup OOM, ~41.8 GiB anon RSS at kill):
+  a single 12 GiB card cannot hold enough experts on a 45 GiB host, which is why the three-card shape is
+  the verified desktop2 configuration.
+- **Unverified:** tool calls
+  through the real GPU engine (the dialect is template/fixture/mock-engine checked, the GPU smoke was text + vision);
+  long-context soaks beyond the bench prompts; Windows.
+- **Limits:** serve's `_count_tokens` / context-room check counts one placeholder per image (the expanded count is
+  used in run accounting); `detail: "low"` still reads the full-size image; PDFs are text-only; decode @3703 as above.
+- **Tuning (2026-12-20):**
+  - Knob sweep (same-window baseline steady pp 756.17/1020.50/1023.83, tg 73.82/63.97/69.01;
+    placement 14848/14848 required to count):
+    - `--lookup 3` (depth 2): **SHIP.** tg steady +19.4/+15.9/+7.0% @512/@3703/@14855 vs the
+      same-window baseline, both reps beating both baseline reps at every size — but the @3703
+      headline is inflated by a dipped baseline rep2 (MTP acceptance 61.4%); the true @3703 gain
+      is +1..+16% (tightest pair +0.79%). Greedy byte-identical 5/5.
+    - `--chunk 2048 --vram-reserve-gb 0.15`: **SHIP.** pp +20.3/+18.0% @3703/@14855, both reps,
+      full placement first try (kv+scratch 0.89 GiB/GPU); pp@512 is a structural tie (a 512-token
+      prompt fits one chunk either way), judged ship-OK with that caveat.
+    - NO-SHIP: depth 3/4 (lose tg @512/@14855; their @3703 wins are dip-reversals), `--kv q8_0`
+      (tg @14855 −4.7% steady, pp −6/−7% — fails the >5% bar; coherent on the checks but slower),
+      `--split 19/23` (placement 93.2%/96.3% — disqualified; auto 21 is the only full-residency
+      split), `--cpu-threads 16` (noise). Combined lookup+chunk keeps the pp gains; its tg@3703
+      rep2 dip (65.64 vs rep1 78.47) is the known variance — the ship rests on the individual knobs,
+      not on the combined run.
+  - Profiling (8 invocations, no code changes): top hotspot is prefill grouped-MoE efficiency
+    vs chunk tokens (marginal rate 1013 tok/s @chunk1024 → 1195 @chunk2048; chunk4096 still rising
+    to 1340 but spills at 96.1%, an upper bound only). Decode verify overhead is #2 but bounded,
+    not isolated (the 23–41% figure assumes an unmeasured trunk-cost range — do not quote it as
+    measured). Host staging/cpu-threads/overlap/promote are inert at full residency; split 21 is
+    the unique placement-clean split (20/22 derived to spill). No per-kernel timers exist in the
+    SYCL engine and `intel_gpu_top` cannot read the xe cards, so per-card busy% is unmeasured.
+  - Kernel (commit `08f3da687`): KS64 slab on the C64 grouped-XMX tile only
+    (`launch_xmx_mxfp4_grouped`; C16/C32 stay KS32; no decode-path change). Steady pp +3.59%
+    @4096 vs the baseline (**steady-only**: rep1 −1.91%, mean +0.84%) and +3.36% @14855
+    (**robust**: both reps clear the historical cluster). Placement 14848/14848; 5/5 greedy
+    byte-identical; needle exact. The pp512 steady 857.94 has no KS64 mechanism (C16 tile) and
+    is an unexplained anomaly — **not credited**.
+  - Ship: catalog defaults are now `--lookup 3 --chunk 2048 --vram-reserve-gb 0.15` alongside
+    the existing mtp-depth 2 / kv bf16 / promote 3 / expert-profile off; promote stays 3 (inert),
+    split and cpu-threads stay auto, state stays `verified`. Focused tests 84 passed/9 skipped;
+    full serve suite 1044 passed/24 skipped/7026 subtests (baseline unchanged). Serve proof
+    with the shipped config (safety-guarded): load 23.55 s with `chunk=2048` in the loaded
+    line, placement 14848/14848 (kv+scratch 0.89 GiB/GPU), text `17*23` → `391`, vision `[mmproj] 224x224 -> 71
+    vision tokens (…, nans=0, gpu)` with a coherent reply, one 32-token temp-0 decode coherent
+    (serve-reported 59.3 tok/s, drafts 14/28 accepted); clean SIGTERM shutdown, guard status 0,
+    journal 0 guard-pattern hits.
+
 ## 2026-12-14: the build with Ubuntu 24.04's xe header (reported in #4, no GPU used)
 
 - **What:** `xe_gpu_from_xe2()` in `src/core/device.cpp` read `drm_xe_gt::ip_ver_major`, which Ubuntu 24.04's

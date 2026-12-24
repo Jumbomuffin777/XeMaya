@@ -6,8 +6,9 @@
     catalog.py [--root DIR ...] [--configs DIR] [--engine EXE] [--write] [--tokenizers] [--pretty]
 
 Walks the roots (default: $XEMAYA_MODEL_ROOTS, a colon-separated list) for GGUF files (a split model's first shard),
-reads each header and keeps the architectures XeMaya's engine runs (`general.architecture`): glm5-next, deepseek41
-and qwen4exp (and minimax-m3, held back from the releases, where XEMAYA_UNRELEASED=1 is set).  Nothing is loaded and no GPU is opened.
+reads each header and keeps the architectures XeMaya's engines run (`general.architecture`): glm5-next, deepseek41
+and qwen4exp in the plain engine (and minimax-m3, held back from the releases, where XEMAYA_UNRELEASED=1 is set),
+plus nemochonk, which a family's own standalone engine (`exe`, below) runs.  Nothing is loaded and no GPU is opened.
 
 Per model: its id, name, family, quantization, files and bytes, the context it was trained for, what the engine and
 the server do with it (tools, reasoning, vision, drafting), how far it is checked (`state`: "verified" against a
@@ -64,6 +65,38 @@ FAMILIES = {
         "note": "Experimental: correct on its chat template (32 of 32 forced tokens on three Arc cards) but slow "
                 "(2-4 tok/s decode): 30% of its experts do not fit in VRAM. No tool calls, vision or drafting yet.",
         "args": ["--layer-split", "auto", "--mmap-experts", "--spec", "0"], "unreleased": True},
+    # NemoChonk runs in its own standalone engine (third_party/main/strata-nemochonk, built as xemaya-nemochonk),
+    # not the plain engine, so its entry declares how that engine is invoked: "exe" is the binary's file name
+    # beside `--engine`'s (engine/xemaya-nemochonk beside engine/strata in a deploy), "model_arg"/"ctx" replace
+    # the plain engine's --native/--max-context, and "mtp_glob" names the external MTP head file discovered
+    # beside the model (mtp_candidates).  A family with its own "exe" also skips the plain engine's expert-kernel
+    # check in describe(): the standalone engine's kernels are not that check's subject (NemoChonk's routed
+    # experts are up/down MXFP4 at the 768 latent, with no gate tensor).  The server dialect (Mistral v15
+    # template, [TOOL_CALLS], reasoning effort) is wired in serve/; "mmproj_glob" likewise names the Pixtral
+    # vision projector discovered beside the model: found, its --mmproj arg joins the launch and the record
+    # advertises vision; absent, neither (text still runs).  Serve sends images to the engine's own encoder
+    # (serve/nemochonk.py, the --serve image= keys); the GPU proofs are the N7/N8 windows (see STATUS.md).
+    "nemochonk": {
+        "family": "nemochonk-nano-95b", "label": "NemoChonk-Nano-95B", "state": "verified", "tools": True,
+        "reasoning": True, "vision": True, "draft": False,
+        "note": "Checked on B65+B70 against the Strata SYCL bar (UD-Q8_K_XL + MTP depth 2): prefill and decode "
+                "@512/@14855 beat the recorded bar 3/3 steady-state invocations; decode @3703 without lookup was "
+                "within demonstrated noise (steady 1/3). Tuning (T1/T3): --lookup 3 adds decode (+19.4/+15.9/+7.0% "
+                "steady @512/@3703/@14855 vs the same-window baseline, but the @3703 headline is inflated by a "
+                "dipped baseline rep — true gain +1..+16%); --chunk 2048 --vram-reserve-gb 0.15 adds prefill "
+                "+20/+18% @3703/@14855 (@512 tie is structural: one chunk either way); the KS64-on-C64 kernel adds "
+                "+3.59% steady @4096 (rep1 -1.91%, mean +0.84% — a steady-only win) and +3.36% @14855 (robust), "
+                "with a pp512 857.94 anomaly not credited. --promote 3 is inert at full 14848/14848 VRAM residency: "
+                "it is not credited for any result and must not be flipped on this evidence. The server renders "
+                "the Mistral v15 template with [TOOL_CALLS] and reasoning effort (checked with templates, fixtures "
+                "and the mock engine) and sends image parts to the engine's own Pixtral encoder, GPU-checked in "
+                "N7; limits and tuning detail in STATUS.md.",
+        "exe": "xemaya-nemochonk", "model_arg": "--model", "ctx": 262144,
+        "args": ["--gpus", "2", "--gpu-ids", "0,1", "--ctx", "262144", "--kv", "bf16", "--lookup", "3",
+                 "--chunk", "2048", "--vram-reserve-gb", "0.15", "--promote", "3",
+                 "--expert-profile", "off"],
+        "mtp_glob": "mtp-*.gguf", "mtp_arg": "--mtp-gguf", "mtp_args": ["--mtp-depth", "2"],
+        "mmproj_glob": "mmproj-*.gguf", "mmproj_arg": "--mmproj"},
 }
 # Inkling (inkling2, and inkling2_loop for its looped-core layout): upstream Strata runs it in a separate engine
 # (engine/src/inkling2, `strata-inkling`, with a SYCL backend for Arc); XeMaya builds it (tools/xemaya/build_inkling.sh)
@@ -130,7 +163,7 @@ def first_shards(roots):
             m = SHARD.search(p.name)
             if m and m.group(1) != "00001":
                 continue
-            if p.name.startswith("mmproj"):
+            if p.name.startswith(("mmproj", "mtp-")):   # auxiliary files (vision projector, MTP head): not models
                 continue
             yield p
 
@@ -289,6 +322,31 @@ def engram_candidates(first):
     return out
 
 
+def mtp_candidates(first, pattern):
+    """Files beside the model of `first` matching `pattern` (a family's "mtp_glob", e.g. mtp-*.gguf, or its
+    "mmproj_glob", e.g. mmproj-*.gguf): in the model's own folder or the folder above it (unsloth's layout:
+    <repo>/<quant>/ shards and <repo>/mtp-*.gguf / <repo>/mmproj-*.gguf in the parent).  The model file itself
+    is never its own sibling file."""
+    seen, out = set(), []
+    for d in (first.parent, first.parent.parent):
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob(pattern)):
+            rp = p.resolve()
+            if p.is_file() and rp != first.resolve() and rp not in seen:
+                seen.add(rp)
+                out.append(p)
+    return out
+
+
+def engine_exe(family, engine):
+    """The binary a family's server config runs: its own "exe" (a file name beside `--engine`'s binary, so
+    engine/xemaya-nemochonk beside engine/strata in a deploy), or `--engine` itself for the plain engine."""
+    if engine is None:
+        return None
+    return str(pathlib.Path(engine).parent / family["exe"]) if family.get("exe") else str(engine)
+
+
 def engram_preference():
     env = os.environ.get("XEMAYA_ENGRAM_TYPES", "")
     return [t.strip().upper() for t in env.split(",") if t.strip()] or ENGRAM_PREFERENCE
@@ -363,11 +421,38 @@ def describe(first, configs, engine):
     quant = next((q for q in ("IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K_M", "Q5_K_M",
                               "Q6_K", "Q8_0") if q.lower() in stem.lower()), None)
     trained = int(meta.get(f"{arch}.context_length") or 0)
-    # the context a start asks for by default: the K/V cache is VRAM the experts do not get
-    default_ctx = min(trained or 32768, 32768)
-    args = ["--native", str(first), "--max-context", str(default_ctx), *fam["args"]]
+    # the context a start asks for by default: the K/V cache is VRAM the experts do not get (a family's own
+    # engine keys its "ctx" in its args instead, and takes it as the default here too)
+    default_ctx = fam.get("ctx") or min(trained or 32768, 32768)
+    # the plain engine is told its model by --native/--max-context; a family's own engine declares its
+    # "model_arg" (--model) and carries its context in its "args"
+    args = [fam.get("model_arg", "--native"), str(first)]
+    if not fam.get("model_arg"):
+        args += ["--max-context", str(default_ctx)]
+    # the external MTP head, when the family declares one and a file is beside the model: its file and the
+    # family's "mtp_args" follow the model argument; without a file the args are omitted (base mode)
+    mtp = None
+    if fam.get("mtp_glob"):
+        found = mtp_candidates(first, fam["mtp_glob"])
+        mtp = {"selected": str(found[0]) if found else None, "candidates": [str(p) for p in found]}
+        if found:
+            args += [fam["mtp_arg"], str(found[0]), *fam.get("mtp_args", [])]
+    # the vision projector, discovered the same way: a family's "mmproj_glob" names it (e.g. mmproj-*.gguf in
+    # the model folder or the folder above it, unsloth's layout).  Found, its arg joins the launch after the
+    # MTP head's and this record advertises vision; absent, no arg and no vision for this record (the model
+    # still runs as text) - vision follows the file actually beside this model, not the family's word alone.
+    mmproj = None
+    vision = fam["vision"]
+    if fam.get("mmproj_glob"):
+        found = mtp_candidates(first, fam["mmproj_glob"])
+        mmproj = {"selected": str(found[0]) if found else None, "candidates": [str(p) for p in found]}
+        vision = bool(found)
+        if found:
+            args += [fam["mmproj_arg"], str(found[0])]
+    args += fam["args"]
     if engram and engram["selected"] and engram.get("own") is False:
         args += ["--ple", engram["selected"]]
+    exe = engine_exe(fam, engine)
     out = {
         "id": mid, "name": f"{name}" + (f" · {quant}" if quant and quant not in name else ""),
         "family": fam["family"], "family_label": fam["label"], "architecture": arch, "quantization": quant,
@@ -379,17 +464,25 @@ def describe(first, configs, engine):
         # for a front-end that plans a hybrid segment: the blocks, and the floats a row has where they are cut
         "blocks": int(meta.get(f"{arch}.block_count") or 0), "embedding_length": int(meta.get(f"{arch}.embedding_length") or 0),
         "state": fam["state"], "note": fam["note"],
-        "capabilities": {"tools": fam["tools"], "reasoning": fam["reasoning"], "vision": fam["vision"],
+        "capabilities": {"tools": fam["tools"], "reasoning": fam["reasoning"], "vision": vision,
                          "streaming": True, "draft": fam["draft"]},
         "engine_args": args, "ready": True, "missing": [],
     }
     if engram is not None:
         out["engram"] = engram
         out["bytes_engram"] = engram.get("bytes") or 0
+    if mtp is not None:
+        out["mtp"] = mtp
+    if mmproj is not None:
+        out["mmproj"] = mmproj
+    if fam.get("exe") and exe is not None:
+        out["exe"] = exe
     if missing_files:
         out["ready"] = False
         out["missing"].append(f"{len(missing_files)} of {len(files)} model files")
-    gaps = expert_gaps([t for tab in tables if tab for t in tab["tensors"]])
+    # a family with its own "exe" runs a standalone engine: the plain engine's expert-kernel mirror
+    # (expert_gaps) does not describe its kernels, so it is not applied to it (see the FAMILIES comment)
+    gaps = [] if fam.get("exe") else expert_gaps([t for tab in tables if tab for t in tab["tensors"]])
     if gaps:
         out["ready"] = False
         out["missing"].append(describe_gaps(gaps))
@@ -404,16 +497,20 @@ def describe(first, configs, engine):
         if not (tok / "tokenizer.json").is_file():
             out["ready"] = False
             out["missing"].append("the tokenizer folder (catalog.py --write --tokenizers)")
-    if engine is None or not pathlib.Path(engine).is_file():
+    if exe is None or not pathlib.Path(exe).is_file():
         out["ready"] = False
         out["missing"].append("the engine binary")
     return out
 
 
 def server_config(model, engine):
-    return {"exe": str(engine), "args": model["engine_args"], "cwd": str(pathlib.Path(model["tokenizer"]).parent),
-            "tokenizer": model["tokenizer"], "model_name": model["id"], "hybrid_file": model["hybrid_file"]}
-
+    # the model's own engine binary when describe() resolved one (a family's "exe"), else the --engine given.
+    # "log" is the house form <configs>/<id>.engine.log beside the config file: serve sends engine stderr there,
+    # and without the key it goes to DEVNULL (serve/server.py StrataEngine), so every generated config carries it.
+    return {"exe": model.get("exe") or str(engine), "args": model["engine_args"], "cwd": str(pathlib.Path(model["tokenizer"]).parent),
+            "tokenizer": model["tokenizer"], "model_name": model["id"], "arch": model["architecture"],
+            "hybrid_file": model["hybrid_file"],
+            "log": str(pathlib.Path(model["config"]).parent / f"{model['id']}.engine.log")}
 
 UNIT = """[Unit]
 Description=XeMaya {name} (Frontier router model {mid})

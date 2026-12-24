@@ -113,6 +113,30 @@ MINIMAX_M2_PATTERN = (
     r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
 
+# Mistral Tekken (Pixtral / NemoChonk): llama.cpp's LLAMA_VOCAB_PRE_TYPE_TEKKEN and
+# LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 (src/llama-vocab.cpp), the case-split arms of the original
+# tokenizer.json regex. `tekken-num3` groups digits right-aligned in threes (`1234567` splits as
+# `1`, `234`, `567`); plain `tekken` takes them one by one. Ported from Strata 37a13e4d0, whose
+# serve tokenizer also sets ignore_merges for these (a piece that is itself a token is taken whole).
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
 
 class _SeqSplit:
     """A pre-tokenizer of several regexes applied in turn (llama.cpp's unicode_regex_split over regex_exprs): each
@@ -165,6 +189,9 @@ PRE_TYPES = {
     HUNYUANIMAGE3_PRE: (QWEN2_PATTERN, True, "tencent/HunyuanImage-3.0*'s tokenizer.json, 2026-10-24"),
     "joyai-llm": (DEEPSEEK3_PATTERNS, False, "llama.cpp 8642541b2 src/llama-vocab.cpp L329 (LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM)"),
     "minimax-m2": (MINIMAX_M2_PATTERN, False, "llama.cpp 8642541b2 src/llama-vocab.cpp L448 (LLAMA_VOCAB_PRE_TYPE_MINIMAX_M2)"),
+    "tekken": (TEKKEN_PATTERN, True, "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN)"),
+    "pixtral": (TEKKEN_PATTERN, True, "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN)"),
+    "tekken-num3": (TEKKEN_NUM3_PATTERN, True, "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3)"),
 }
 
 # The strings a file's pre-tokenizer regex is compared against another shape's on: enough of the classes
@@ -224,6 +251,10 @@ class Tokenizer:
                 if ty in (3, 4):
                     self.special_tokens[tokens[i]] = i
         always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
+        # Exposed distinctly (the two classes above): serve's literal protection (serve/frontend.py
+        # literal_tags) must keep a quoted type-4 literal as text too, not only CONTROL ones - the
+        # type-4 tokens are matched even without parse_special, so nothing else stops them.
+        self.user_defined_tokens = always
         self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
         # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
         # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.

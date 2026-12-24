@@ -172,6 +172,43 @@ path = ["third_party/main/strata-inkling/engine/src/inkling2/sycl/ink_sycl_backe
 SPDX-FileCopyrightText = ["2026 Niko1221 and the Strata contributors", "2026 Jumbomuffin777 and the XeMaya contributors"]
 SPDX-License-Identifier = "LGPL-3.0-or-later AND MIT"
 
+# Test-only chat template from the NemoChonk model GGUF. See NOTICE.
+[[annotations]]
+path = ["serve/fixtures/nemochonk/chat_template.jinja"]
+SPDX-FileCopyrightText = "2026 Mistral"
+SPDX-License-Identifier = "LicenseRef-Mistral-5-Ecosystem-Open-Weight"
+
+# sheigl Strata fork's SYCL NemoChonk engine (third_party/main/strata-nemochonk/UPSTREAM.md): MIT; its dpct/ helper
+# headers Apache-2.0 WITH LLVM-exception (Intel); its stb_image.h MIT or the Unlicense; the files XeMaya changes
+# (the N1 cherry-picks, the GEMV row-invariance port, the T3 KS64 grouped-XMX kernel, the P3 promote-arena
+# hardening, and the U3 compiler-portable/free-fallback build changes) are LGPL-3.0-or-later AND MIT
+[[annotations]]
+path = ["third_party/main/strata-nemochonk/**"]
+SPDX-FileCopyrightText = "2026 Niko1221 and the Strata contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["third_party/main/strata-nemochonk/engine/sycl/include/dpct/**"]
+SPDX-FileCopyrightText = "Copyright (C) Intel Corporation"
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception"
+
+[[annotations]]
+path = ["third_party/main/strata-nemochonk/engine/third_party/stb/**"]
+SPDX-FileCopyrightText = "Sean Barrett"
+SPDX-License-Identifier = "MIT OR Unlicense"
+
+[[annotations]]
+path = ["third_party/main/strata-nemochonk/engine/src/nemochonk/nc_http_server.hpp",
+        "third_party/main/strata-nemochonk/engine/src/nemochonk/nc_tekken.hpp",
+        "third_party/main/strata-nemochonk/engine/src/nemochonk/nc_engine.hpp",
+        "third_party/main/strata-nemochonk/engine/src/nemochonk/sycl/nc_engine_sycl.cpp",
+        "third_party/main/strata-nemochonk/engine/src/nemochonk/sycl/nc_kernels_sycl.cpp",
+        "third_party/main/strata-nemochonk/engine/src/nemochonk/sycl/nc_mxfp4_xmx_sycl.cpp",
+        "third_party/main/strata-nemochonk/engine/src/nemochonk/sycl/CMakeLists.txt",
+        "third_party/main/strata-nemochonk/engine/src/nemochonk/nc_mmproj.hpp"]
+SPDX-FileCopyrightText = ["2026 Niko1221 and the Strata contributors", "2026 Jumbomuffin777 and the XeMaya contributors"]
+SPDX-License-Identifier = "LGPL-3.0-or-later AND MIT"
+
 # XeMaya's own records without a comment of their own: the status and plan, the reference token sets and the
 # recorded benchmark runs
 [[annotations]]

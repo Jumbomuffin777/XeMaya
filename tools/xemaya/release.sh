@@ -11,14 +11,15 @@
 # OpenCL CPU device run before anything is packed: no GPU is opened.  Out comes, in XEMAYA_RELEASE_OUT (default
 # build/release):
 #
-#   xemaya-<version>-linux-x86_64.tar.xz    the commit's source with engine/ (the built programs and oneMath), the
-#                                           `xemaya.sh` command and BUILDINFO
+#   xemaya-<version>-linux-x86_64.tar.xz    the commit's source with engine/ (the built programs and oneMath),
+#                                           the `xemaya.sh` command and BUILDINFO
 #   xemaya-<version>-source.tar.gz          the commit's source alone
 #   SHA256SUMS                              of the two
 #
-# Intel's run-time libraries (SYCL, oneMKL) are not in the folder: `./xemaya.sh setup` installs them from PyPI, or an
-# installed oneAPI is used.  Needs cmake, ninja, patchelf and xz.  XEMAYA_CMAKE_ARGS adds CMake arguments (a local
-# source of a fetched dependency, for example).  XEMAYA_JOBS is the number of files compiled at once (default 4); XEMAYA_GGML_DIR a
+# Intel's run-time libraries (SYCL, oneMKL) are not in the folder: `./xemaya.sh setup`
+# installs them from PyPI, or an installed oneAPI is used.  Needs cmake, ninja, patchelf and xz.
+# XEMAYA_CMAKE_ARGS adds CMake arguments (a local source of a fetched dependency, for example).  XEMAYA_JOBS is the
+# number of files compiled at once (default 4); XEMAYA_GGML_DIR a
 # llama.cpp checkout at the pinned commit (default: CMake fetches it).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

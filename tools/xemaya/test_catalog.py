@@ -6,6 +6,8 @@
   * qwen4exp at Qwen 4's shape is listed as Qwen 4, never as Qwen3.8, and not offered to start;
   * the Engram table: found in its own shard, or chosen from an engram/ folder when that shard is absent (--ple), and
     a table of another slot, width or type refused with the reason.
+  * nemochonk (its own standalone engine): ready with 2 shards, `--mtp-gguf` beside the model (and omitted
+    without one), the engine binary beside `--engine`'s in its server config, and no plain-engine expert check.
 
     python3 -m unittest tools/xemaya/test_catalog.py -v
 """
@@ -67,6 +69,20 @@ def qwen4_meta(n_embd=2048, blocks=41, nextn=1, heads=16, **extra):
          "qwen4exp.ple.head_vocab_sizes": [100, 200, 186], "tokenizer.ggml.pre": "qwen4"}
     m.update(extra)
     return m
+
+
+def nemochonk_meta(**extra):
+    m = {"general.architecture": "nemochonk", "general.name": "NemoChonk-Nano-95B-A7B-Preview",
+         "nemochonk.block_count": 40, "nemochonk.embedding_length": 3072, "nemochonk.context_length": 1048576,
+         "nemochonk.expert_count": 512, "tokenizer.ggml.pre": "tekken-num3"}
+    m.update(extra)
+    return m
+
+
+def nemochonk_experts(layer):
+    # UD-Q8_K_XL's routed experts: up/down MXFP4 at the 768 latent, 4096 wide, 512 experts, no gate tensor
+    return [(f"blk.{layer}.ffn_up_exps.weight", [768, 4096, 512], "MXFP4"),
+            (f"blk.{layer}.ffn_down_exps.weight", [4096, 768, 512], "MXFP4")]
 
 
 def experts(layer, gate, up, down, n_embd=2048, n_ff=512, n_expert=256):
@@ -134,6 +150,138 @@ class Describe(unittest.TestCase):
                        "deepseek41.embedding_length": 5120}, experts(0, "IQ1_S", "IQ1_S", "IQ1_S", 5120, 2304, 384))
         d = self.describe(f)
         self.assertTrue(d["ready"], d["missing"])
+
+    def nemochonk_layout(self, with_mtp=True, second_shard=True, with_mmproj=False):
+        """The real host layout: UD-Q8_K_XL shards in a quant folder, the mtp-*.gguf head and the
+        mmproj-BF16.gguf vision projector in its parent."""
+        repo = self.root / "NemoChonk-Nano-95B-A7B-Preview-GGUF"
+        root = repo / "UD-Q8_K_XL"
+        stem = "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL"
+        first = root / f"{stem}-00001-of-00002.gguf"
+        write_gguf(first, {**nemochonk_meta(), **split(0)}, nemochonk_experts(3) + nemochonk_experts(4))
+        if second_shard:
+            write_gguf(root / f"{stem}-00002-of-00002.gguf", split(1), [("token_embd.weight", [3072, 262144], "BF16")])
+        mtp = repo / "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+        if with_mtp:
+            write_gguf(mtp, {}, [])
+        if with_mmproj:
+            write_gguf(repo / "mmproj-BF16.gguf", {}, [])
+        return first, mtp, repo
+
+    def nemochonk_engine(self):
+        exe = self.root / "xemaya-nemochonk"   # beside the dummy --engine (self.engine) in self.root
+        exe.write_bytes(b"")
+        return exe
+
+    def test_nemochonk_is_ready_with_the_mtp_head_beside_it(self):
+        first, mtp, _ = self.nemochonk_layout()
+        exe = self.nemochonk_engine()
+        configs = self.root / "configs"
+        tok = configs / "xemaya-nemochonk-nano-95b-a7b-preview-ud-q8-k-xl" / "tokenizer"
+        tok.mkdir(parents=True)
+        (tok / "tokenizer.json").write_text("{}")
+        d = catalog.describe(first, configs, str(self.engine))
+        self.assertTrue(d["ready"], d["missing"])
+        self.assertEqual(d["id"], "xemaya-nemochonk-nano-95b-a7b-preview-ud-q8-k-xl")
+        self.assertEqual(d["architecture"], "nemochonk")
+        self.assertEqual(d["family"], "nemochonk-nano-95b")
+        self.assertEqual(d["family_label"], "NemoChonk-Nano-95B")
+        self.assertEqual(d["state"], "verified")   # N7/N8 GPU evidence vs the Strata bar (tg@3703 caveat in the note)
+        self.assertEqual(d["files"], 2)
+        self.assertEqual(d["context_trained"], 1048576)
+        self.assertEqual(d["context_default"], 262144)
+        self.assertEqual(d["capabilities"], {"tools": True, "reasoning": True, "vision": False,
+                                             "streaming": True, "draft": False})
+        self.assertNotIn("engram", d)               # no ple keys: the Engram check skips cleanly
+        self.assertEqual(d["mtp"]["selected"], str(mtp))
+        self.assertEqual(d["exe"], str(exe))
+        args = d["engine_args"]
+        self.assertEqual(args, ["--model", str(first), "--mtp-gguf", str(mtp), "--mtp-depth", "2",
+                                "--gpus", "2", "--gpu-ids", "0,1", "--ctx", "262144", "--kv", "bf16",
+                                "--lookup", "3", "--chunk", "2048", "--vram-reserve-gb", "0.15",
+                                "--promote", "3", "--expert-profile", "off"])
+        cfg = catalog.server_config(d, self.engine)
+        self.assertEqual(cfg["exe"], str(exe))      # the standalone engine beside engine/strata, not strata itself
+        self.assertEqual(cfg["arch"], "nemochonk")
+        self.assertEqual(cfg["args"], args)
+        # N9: generated configs carry the house log path (serve otherwise sends engine stderr to DEVNULL),
+        # and nothing else changes: the key set is exactly the pre-fix keys plus "log"
+        self.assertEqual(cfg["log"], str(configs / "xemaya-nemochonk-nano-95b-a7b-preview-ud-q8-k-xl.engine.log"))
+        self.assertEqual(set(cfg), {"exe", "args", "cwd", "tokenizer", "model_name", "arch", "hybrid_file", "log"})
+
+    def test_nemochonk_mmproj_beside_it_adds_the_arg_and_vision(self):
+        first, mtp, repo = self.nemochonk_layout(with_mmproj=True)
+        proj = repo / "mmproj-BF16.gguf"               # the parent folder, as on this host
+        self.nemochonk_engine()
+        d = self.describe(first)
+        self.assertTrue(d["ready"], d["missing"])
+        self.assertEqual(d["mmproj"]["selected"], str(proj))
+        self.assertTrue(d["capabilities"]["vision"])
+        self.assertEqual(d["engine_args"], ["--model", str(first), "--mtp-gguf", str(mtp), "--mtp-depth", "2",
+                                            "--mmproj", str(proj),
+                                            "--gpus", "2", "--gpu-ids", "0,1", "--ctx", "262144", "--kv", "bf16",
+                                            "--lookup", "3", "--chunk", "2048", "--vram-reserve-gb", "0.15",
+                                            "--promote", "3", "--expert-profile", "off"])
+
+    def test_nemochonk_without_an_mmproj_file_has_no_vision_or_arg(self):
+        first, _, _ = self.nemochonk_layout()          # no mmproj anywhere
+        self.nemochonk_engine()
+        d = self.describe(first)
+        self.assertTrue(d["ready"], d["missing"])      # text still runs
+        self.assertIsNone(d["mmproj"]["selected"])
+        self.assertEqual(d["mmproj"]["candidates"], [])
+        self.assertFalse(d["capabilities"]["vision"])
+        self.assertNotIn("--mmproj", d["engine_args"])
+
+    def test_nemochonk_mmproj_in_the_same_folder_is_found(self):
+        first, _, _ = self.nemochonk_layout()
+        self.nemochonk_engine()
+        proj = first.parent / "mmproj-BF16.gguf"       # beside the shards, not in the parent
+        write_gguf(proj, {}, [])
+        d = self.describe(first)
+        self.assertEqual(d["mmproj"]["selected"], str(proj))
+        self.assertTrue(d["capabilities"]["vision"])
+        self.assertEqual(d["engine_args"][2:4], ["--mtp-gguf", d["mtp"]["selected"]])
+        i = d["engine_args"].index("--mmproj")
+        self.assertEqual(d["engine_args"][i:i + 2], ["--mmproj", str(proj)])
+
+    def test_nemochonk_without_an_mtp_file_runs_without_mtp_args(self):
+        first, _, _ = self.nemochonk_layout(with_mtp=False)
+        self.nemochonk_engine()
+        d = self.describe(first)
+        self.assertTrue(d["ready"], d["missing"])
+        self.assertIsNone(d["mtp"]["selected"])
+        self.assertEqual(d["engine_args"], ["--model", str(first), "--gpus", "2", "--gpu-ids", "0,1",
+                                            "--ctx", "262144", "--kv", "bf16", "--lookup", "3",
+                                            "--chunk", "2048", "--vram-reserve-gb", "0.15", "--promote", "3",
+                                            "--expert-profile", "off"])
+
+    def test_nemochonk_mtp_head_in_the_same_folder_is_found(self):
+        first, mtp, _ = self.nemochonk_layout(with_mtp=False)
+        self.nemochonk_engine()
+        write_gguf(first.parent / mtp.name, {}, [])   # beside the shards, not in the parent
+        d = self.describe(first)
+        self.assertEqual(d["mtp"]["selected"], str(first.parent / mtp.name))
+        self.assertEqual(d["engine_args"][2:4], ["--mtp-gguf", str(first.parent / mtp.name)])
+
+    def test_nemochonk_missing_a_shard_is_not_ready(self):
+        first, _, _ = self.nemochonk_layout(second_shard=False)
+        self.nemochonk_engine()
+        d = self.describe(first)
+        self.assertFalse(d["ready"])
+        self.assertTrue(any("1 of 2 model files" in m for m in d["missing"]), d["missing"])
+
+    def test_nemochonk_without_its_engine_is_not_ready(self):
+        first, _, _ = self.nemochonk_layout()         # no xemaya-nemochonk beside the dummy strata
+        d = self.describe(first)
+        self.assertFalse(d["ready"])
+        self.assertTrue(any(m == "the engine binary" for m in d["missing"]), d["missing"])
+
+    def test_first_shards_skips_auxiliary_files(self):
+        first, mtp, repo = self.nemochonk_layout()
+        write_gguf(repo / "mmproj-BF16.gguf", {}, [])
+        self.assertEqual(list(catalog.first_shards([self.root])),
+                         [first])                     # neither the mtp head nor mmproj is a model
 
     def test_qwen38_shape_is_qwen38(self):
         f = self.root / "q38" / "Q-00001-of-00001.gguf"

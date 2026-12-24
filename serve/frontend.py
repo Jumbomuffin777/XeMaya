@@ -86,7 +86,12 @@ class ChatTemplate:
         # GLM's templates (GLM-5.3-Flash): a call is `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...
         # </tool_call>`, read through GlmCallRewriter; the thinking always opened, its effort low, high or max
         # DeepSeek-V4.1's templates: a call is a `<｜DSML｜ calls>` block, read through serve/dsml.py's DsmlOutputParser
-        self.call_form = "glm" if "<arg_key>" in self.source else "dsml" if "｜DSML｜" in self.source else "qwen"
+        # NemoChonk's (Mistral Tekken v15): a call is `[TOOL_CALLS]NAME[ARGS]{...}`, read through
+        # serve/nemochonk.py's NemochonkOutputParser; its template writes bos_token/eos_token vars and
+        # never reads add_generation_prompt (it renders the whole history, the reply continues it)
+        self.call_form = ("glm" if "<arg_key>" in self.source else "dsml" if "｜DSML｜" in self.source
+                          else "nemochonk" if "[TOOL_CALLS]" in self.source else "qwen")
+        self.uses_generation_prompt = "add_generation_prompt" in self.source
         self.caps = self._detect_caps()
         self.thinking = self._thinking_levels()
 
@@ -97,6 +102,8 @@ class ChatTemplate:
         only turns its thinking on and off, on; none at all, no levels."""
         if self.call_form == "glm":
             return {"levels": ["none", "low", "high", "max"], "default": "max"}
+        if self.call_form == "nemochonk":
+            return {"levels": ["none", "low", "high", "max"], "default": "high"}
         if self.harmony:
             return {"levels": ["none", "low", "medium", "high"], "default": "medium"}
         if "reasoning_effort" in self.source:
@@ -132,8 +139,41 @@ class ChatTemplate:
             kwargs = {**kwargs, "reasoning_effort": {"low": "low", "medium": "high", "high": "high"}.get(str(effort))}
         elif self.harmony and kwargs.get("reasoning_effort") == "xhigh":   # Harmony's efforts: low, medium and high
             kwargs = {**kwargs, "reasoning_effort": "high"}
+        nemo_off = False
+        if self.call_form == "nemochonk":
+            # The template reads bos_token/eos_token (serve defines neither) and its effort is low/high/max
+            # (default high, refused otherwise): map a client's words to those (serve/nemochonk.py's table),
+            # and for thinking off render as high and take the effort back out below - the template has no
+            # "none" (its settings block is left out and an empty thinking block closes the prompt instead,
+            # as the engine's own Tekken encoder writes it).
+            from serve.nemochonk import NEMOCHONK_EFFORT
+            kwargs.setdefault("bos_token", "<s>")
+            kwargs.setdefault("eos_token", "</s>")
+            raw = kwargs.get("reasoning_effort")
+            word = str(raw).strip().lower() if raw is not None else ""
+            if kwargs.get("enable_thinking") is False or word in ("none", "off", "disabled", "false"):
+                nemo_off, kwargs = True, {**kwargs, "reasoning_effort": "high"}
+            elif raw is None or raw == "":
+                kwargs = {**kwargs, "reasoning_effort": "high"}
+            else:
+                kwargs = {**kwargs, "reasoning_effort": NEMOCHONK_EFFORT.get(word, raw)}
         text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
+        if nemo_off:
+            m = re.search(r"\[MODEL_SETTINGS\](.*?)\[/MODEL_SETTINGS\]", text, re.S)
+            if m:
+                try:
+                    settings = json.loads(m.group(1))
+                except ValueError:
+                    settings = None
+                if isinstance(settings, dict):
+                    settings.pop("reasoning_effort", None)
+                    text = (text[:m.start()] + (f"[MODEL_SETTINGS]{json.dumps(settings, ensure_ascii=False)}"
+                                                "[/MODEL_SETTINGS]" if settings else "")
+                            + text[m.end():])
+            if (add_generation_prompt and messages and isinstance(messages[-1], dict)
+                    and messages[-1].get("role") != "assistant"):
+                text += "[THINK][/THINK]"
         if (self.call_form == "glm" and add_generation_prompt and kwargs.get("enable_thinking", True) is False
                 and text.endswith("<think>")):   # GLM's template always opens the thinking: closed at once
             text += THINK_END
@@ -172,6 +212,15 @@ class ChatTemplate:
             prompt = render(messages, tools)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
+            if self.call_form == "nemochonk":
+                got = []
+                for m in re.finditer(r"\[TOOL_CALLS\](strata_caps_call_\d+)\[ARGS\]", prompt):
+                    try:
+                        arguments, _ = json.JSONDecoder().raw_decode(prompt[m.end():])
+                    except ValueError:
+                        return False
+                    got.append({"name": m.group(1), "arguments": arguments})
+                return got == calls and all(reply in prompt for reply in replies)
             if self.call_form == "glm":
                 found = re.findall(r"<tool_call>(strata_caps_call_\d+.*?)</tool_call>", prompt, re.S)
                 bodies = [glm_call_body(b) for b in found]
@@ -187,9 +236,14 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
-        form_tag = "<arg_key>" if self.call_form == "glm" else "<function="
-        return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", form_tag)),
+        if self.call_form == "nemochonk":
+            supports_tools = (all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description"))
+                              and "[AVAILABLE_TOOLS]" in tool_prompt)
+        else:
+            form_tag = "<arg_key>" if self.call_form == "glm" else "<function="
+            supports_tools = all(s in tool_prompt for s in
+                                 ("strata_caps_call_0", "strata_caps_description", "<tool_call>", form_tag))
+        return {"supports_tools": supports_tools,
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -1288,6 +1342,9 @@ def forced_call(tool_choice, tools: list[dict] | None, form: str = "qwen") -> st
     if form == "dsml":      # DeepSeek-V4.1: the same opening in the model's own spelling (serve/dsml.py)
         from serve import dsml
         return dsml.to_dsml_force(forced_call(tool_choice, tools, "qwen"))
+    if form == "nemochonk":      # NemoChonk: the same opening in the model's own spelling (serve/nemochonk.py)
+        from serve import nemochonk
+        return nemochonk.to_nemochonk_force(forced_call(tool_choice, tools, "qwen"))
     kind, name = tool_choice_of(tool_choice)
     names = {t.get("name") for t in tools or [] if isinstance(t, dict)}
     if kind in ("auto", "none"):
@@ -1614,6 +1671,16 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
         raise ValueError("malformed tool call: " + body[:80])
     name = body[len("<function="):body.index(">")].strip()      # `<function= capture>`: the model's stray space
     rest = body[body.index(">") + 1:]
+    if rest.lstrip().startswith("<arguments>"):      # NemoChonk (serve/nemochonk.py): the arguments as one JSON object, types as written
+        inner = rest[rest.index("<arguments>") + len("<arguments>"):rest.index("</arguments>")] \
+            if "</arguments>" in rest else ""
+        try:
+            args = json.loads(inner)
+        except ValueError:
+            raise ValueError("malformed tool call arguments: " + inner[:80]) from None
+        if not isinstance(args, dict):
+            raise ValueError("malformed tool call arguments: " + inner[:80])
+        return ToolCall(name=name, arguments=args)
     props = _properties(schema)
     root = schema.get("parameters") if isinstance(schema, dict) else None
     args = {}
@@ -2116,8 +2183,21 @@ class OutputParser:
                 elif stripped.startswith("</function>"):
                     self.sp += len("</function>")
                     self.ss = "function_done"
+                elif stripped.startswith("<arguments>"):   # NemoChonk's whole-JSON arguments (serve/nemochonk.py)
+                    self.sp += len("<arguments>")
+                    self.ss = "argsjson"
                 else:
                     return out          # a tag still arriving (or trailing text): wait
+            elif self.ss == "argsjson":
+                # the JSON object whole, as one streamed piece (its braces are the ones tool_start opened/closes)
+                end = rest.find("</arguments>")
+                if end < 0:
+                    return out
+                inner = rest[:end].strip()
+                if inner.startswith("{") and inner.endswith("}"):
+                    args(inner[1:-1].strip())
+                self.sp += end + len("</arguments>")
+                self.ss = "between"
             elif self.ss == "str":
                 if not self.sval_started:
                     if not rest:

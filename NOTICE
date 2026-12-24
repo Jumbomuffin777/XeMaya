@@ -8,6 +8,13 @@ where the text below says "XeStrata", the same terms and additional permission a
 
 ----------------------------------------------------------------------------------------------------
 
+NemoChonk test fixture
+serve/fixtures/nemochonk/chat_template.jinja contains the chat template from the model GGUF.
+2026 - Mistral. See LICENSES/LicenseRef-Mistral-5-Ecosystem-Open-Weight.txt and
+https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md
+The standalone SYCL engine comes from sheigl's Strata fork. Its provenance and the changes made here
+are recorded in third_party/main/strata-nemochonk/UPSTREAM.md.
+
 XeStrata
 Copyright (C) 2026 MistVVK and the XeStrata contributors
 

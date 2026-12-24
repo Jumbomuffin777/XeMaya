@@ -172,6 +172,9 @@ ANSWER_RESERVE_MIN = 512
 # and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
 REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
+# NemoChonk's thinking closes with [/THINK] (serve/nemochonk.py's wrap-up wording, Strata's dialect)
+NEMOCHONK_REASONING_CLOSE = "\n[/THINK]\n"
+NEMOCHONK_REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.[/THINK]"
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
 # low-effort instruction in place of the xhigh one.  Both off by default.
@@ -1381,6 +1384,13 @@ class StrataEngine:
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
                                                for k in ik):
             keys += " img_keys=" + ",".join(ik)
+        # NemoChonk pictures (serve/nemochonk.py): the standalone engine reads the files itself, one
+        # `image=<path>` key per picture in prompt order (percent/spaces encoded the engine's way).  Only
+        # Service.run sets this, for the nemochonk template form; other engines never see the key.
+        imgs = sampling.get("strata_nemochonk_images")
+        if isinstance(imgs, list) and imgs and all(isinstance(p, str) and p for p in imgs):
+            from serve.nemochonk import encode_image_path
+            keys += "".join(" image=" + encode_image_path(p) for p in imgs)
         # "strata_prefix" (resolved by Service.resolve_prefix to {"tokens": N}): the first N prompt tokens are a shared
         # prefix - the engine pins the checkpoint there.  Absent or unresolved = as before.
         prefix = sampling.get("strata_prefix")
@@ -3183,6 +3193,10 @@ class ByteTokenizer:
     def control_tokens(self):
         return [s for s in self.SPECIALS if s not in self.ALWAYS]
 
+    @property
+    def user_defined_tokens(self):
+        return [s for s in self.SPECIALS if s in self.ALWAYS]
+
     def encode(self, text, parse_special=False, plain=()):
         return self.encode_marked(text, parse_special, plain)[0]
 
@@ -3369,7 +3383,8 @@ class Service:
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.vision_error: str | None = None           # why the configured encoder did not start (images off)
         self.vision_fallback: str | None = None        # why a later encoder serves instead of the configured one
-        self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+        self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+                                   + list(getattr(tokenizer, "user_defined_tokens", ())))
         # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.fit_max_tokens = fit_max_tokens
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -4277,7 +4292,10 @@ class Service:
         kwargs = {"enable_thinking": True, **kwargs}
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
-        if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
+        # a template that never reads add_generation_prompt (NemoChonk's renders the whole history) has no
+        # generation-prompt tail to splice the effort turn into: rendered as asked
+        if not self.effort_end or not getattr(self.template, "uses_generation_prompt", True) \
+                or (not off and effort in (None, "", "xhigh", "high")):
             return self.template.render(messages, tools=tools, **kwargs)
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
@@ -4319,6 +4337,11 @@ class Service:
         finally:
             self.fifo.release()
 
+    def _nemochonk_form(self) -> bool:
+        """The nemochonk template form (Mistral v15): its standalone engine encodes pictures itself from
+        files (serve/nemochonk.py), so image handling branches on this, never on the vision daemon."""
+        return getattr(self.template, "call_form", "") == "nemochonk"
+
     def _note_unreadable_tool_images(self, messages, cancel=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
@@ -4334,7 +4357,26 @@ class Service:
                 if not isinstance(item, dict) or item.get("type") != "image":
                     continue
                 why = "this server has no image encoder" if self.vision is None else None
-                if why is None:
+                if why is not None and self._nemochonk_form():
+                    # NemoChonk's engine reads pictures itself (serve/nemochonk.py): a tool's picture is
+                    # left in place when its bytes are readable and the engine was started with --mmproj
+                    # (INFO images=1); prompt_ids writes its file then.  Unreadable, or no projector: the
+                    # omission note, so one bad tool picture cannot poison the conversation's later turns.
+                    from serve.nemochonk import NO_IMAGES_REPLY
+                    src = item["source"]
+                    try:
+                        if cancel is not None and cancel.is_set():
+                            raise ClientGone()
+                        if (getattr(self.engine, "info", None) or {}).get("images") != 1:
+                            why = NO_IMAGES_REPLY
+                        else:
+                            if src.startswith(("http://", "https://")):
+                                src = fetched[item["source"]] = self.download(src)
+                            Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
+                            why = None
+                    except (ValueError, OSError) as e:
+                        why = (e.strerror or type(e).__name__) if isinstance(e, OSError) else str(e)
+                if why is None and not self._nemochonk_form():   # the daemon probe; nemochonk reads its own files
                     src = item["source"]
                     try:
                         if cancel is not None and cancel.is_set():
@@ -4429,14 +4471,47 @@ class Service:
                         part["source"] = str(image)
         # A stopped reader is not an unreadable tool picture.  Wake it before the tool-image probe can replace
         # that picture with an omission note; load failures keep their admission error, as on the generation path.
-        if wake and images_of(messages) and self._vision_down():
-            self.load()                 # its admission (before_load, the free VRAM) and the encoder's restart
+        if wake and images_of(messages) and (self._vision_down() or
+                                              (self._nemochonk_form() and not self.loaded())):
+            self.load()                 # its admission (before_load, the free VRAM) and the encoder's restart;
+                                        # nemochonk: a down engine has not said images= yet, so bring it up first
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, store=store)
         ids = ids + self.forced_ids(force, kwargs)
         encoded: list = []
         images = images_of(messages)
-        if images:
+        if images and self._nemochonk_form():
+            # NemoChonk's standalone engine encodes the pictures itself (serve/nemochonk.py): the template
+            # already wrote one [IMG] placeholder per picture (a single trailing image of a user turn moves
+            # to the turn's front, in the GGUF template), so the ids stay as rendered - one placeholder each,
+            # which the engine expands in place - and serve only writes each picture's file and hands run()
+            # the paths for the GEN line's image= keys.  INFO images=1 says the engine was started with
+            # --mmproj; without it the request is a clean 400 here (the engine itself would also refuse).
+            from serve.nemochonk import IMG, NO_IMAGES_REPLY, write_images
+            if (getattr(self.engine, "info", None) or {}).get("images") != 1:
+                raise ValueError(NO_IMAGES_REPLY)
+
+            def load(src):
+                if isinstance(src, bytes):
+                    return src
+                if src in fetched:
+                    return fetched[src]
+                return self.download(src) if src.startswith(("http://", "https://")) else Vision.load(src)
+
+            written = write_images(images, load, Vision.normalize, cancel)
+            try:
+                img_ids = self.tok.encode(IMG, parse_special=True)
+            except Exception:                       # no [IMG] special in this vocabulary: cannot match pictures
+                img_ids = []
+            if len(img_ids) != 1 or ids.count(img_ids[0]) != len(written):
+                for p in written:
+                    Path(p).unlink(missing_ok=True)
+                raise ValueError("the prompt and its images do not match")
+            prior_nemo = getattr(self.embeddings, "nemo", None)   # a repeat prompt_ids must not orphan the old files
+            for p in prior_nemo or []:
+                Path(p).unlink(missing_ok=True)
+            self.embeddings.nemo = written          # run() sends the paths; prepare()/drop_embeddings() clear them
+        elif images:
             if self.vision is None:
                 if self.vision_error:
                     raise ValueError("images are unavailable: " + self.vision_error)
@@ -4494,6 +4569,14 @@ class Service:
         prompt; with thinking, Service.run writes it once the thinking is over."""
         self.embeddings.path = None
         self.embeddings.keys = None
+        prior_nemo, self.embeddings.nemo = getattr(self.embeddings, "nemo", None), None
+        # A prepare refused below (the context-room check) has already written this request's nemo picture
+        # files inside prompt_ids, and a retry prepare in the same request (the Responses shown-tools retry,
+        # the truncation-auto loop) must not orphan them when the stash is cleared: unlink them here, exactly
+        # as drop_embeddings() does.  The daemon combined file needs no such step - it is written only after
+        # the checks that refuse, so a refused prepare never leaves one behind.
+        for p in prior_nemo or []:
+            Path(p).unlink(missing_ok=True)
         messages, ids, encoded_ids, encoded = self.prompt_ids(messages, tools, kwargs, force, cancel)
         images = encoded
         ctx = self.engine.max_context
@@ -4538,7 +4621,10 @@ class Service:
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
             write_temporary(combined, [p for p, _ in encoded])
         if req is not None and req.get("strata_prefix") is not None:
-            req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
+            # a nemochonk picture is one placeholder here but many tokens in the engine: like a daemon
+            # picture, it cannot be a shared prefix boundary
+            req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids,
+                                                       bool(images) or bool(getattr(self.embeddings, "nemo", None)))
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"   # where a message's shared part ends in the rendered prompt
@@ -4579,7 +4665,8 @@ class Service:
             effort = kwargs.get("reasoning_effort")
             off = kwargs.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-                  if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
+                  if self.effort_end and getattr(self.template, "uses_generation_prompt", True)
+                  and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
             kw["add_generation_prompt"] = False
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
@@ -4622,6 +4709,9 @@ class Service:
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
         if path is not None:
             Path(path).unlink(missing_ok=True)
+        nemo, self.embeddings.nemo = getattr(self.embeddings, "nemo", None), None   # nemochonk picture files
+        for p in nemo or []:
+            Path(p).unlink(missing_ok=True)
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
@@ -4738,6 +4828,11 @@ class Service:
         reader = GlmOutputParser if form == "glm" else OutputParser
         if form == "dsml":      # DeepSeek-V4.1's call block, rewritten as it streams into the form OutputParser reads
             from serve.dsml import DsmlOutputParser as reader
+        if form == "nemochonk":      # NemoChonk's [THINK]/[TOOL_CALLS] text, rewritten as it streams (serve/nemochonk.py)
+            from serve.nemochonk import NemochonkOutputParser as reader
+        # the text that closes the thinking for a budget/loop-close/retry, in this model's own spelling
+        close_text = NEMOCHONK_REASONING_CLOSE if form == "nemochonk" else REASONING_CLOSE
+        wrap_text = NEMOCHONK_REASONING_WRAP_UP if form == "nemochonk" else REASONING_WRAP_UP
         # #4663: a tool this conversation already called counts as declared (with_history_tools)
         parser = (HarmonyParser(thinking=thinking, tools=tools) if harmony else
                   reader(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
@@ -4788,6 +4883,9 @@ class Service:
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
+        nemo_files, self.embeddings.nemo = getattr(self.embeddings, "nemo", None), None   # nemochonk: files to delete at the end
+        if nemo_files:
+            sampling = {**(sampling or {}), "strata_nemochonk_images": list(nemo_files)}   # the GEN line's image= keys
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,
@@ -5035,7 +5133,7 @@ class Service:
                             if act.kind == loop_guard.CLOSE_THINKING and not closing:
                                 act = act._replace(kind=loop_guard.PENALTY)
                             if closing:
-                                extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                                extra = self.tok.encode(close_text, parse_special=True)
                                 if max_new - n - len(extra) < 1:
                                     extra = []
                                 for t in extra:
@@ -5095,7 +5193,7 @@ class Service:
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                            extra = self.tok.encode(close_text, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -5119,7 +5217,7 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = REASONING_WRAP_UP + (force or "")
+                            text = wrap_text + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -5175,6 +5273,11 @@ class Service:
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
                             seen = prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read
+                            if nemo_files and finish != "cancel" and isinstance(last.get("prompt_tokens"), int) \
+                                    and last["prompt_tokens"] > 0:
+                                # nemochonk: ids holds one [IMG] placeholder per picture, but the engine's DONE
+                                # counts the expanded picture tokens it actually read (Strata's accounting too)
+                                seen = last["prompt_tokens"]
                             self.history.append({
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                 if loaded else None,
@@ -5241,6 +5344,8 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
+            for p in nemo_files or []:                # the engine has read (or will never read) them now
+                Path(p).unlink(missing_ok=True)
         for ev in cut(parser.finish(finish)):
             if one_call and ev.kind in ("tool_start", "tool_args", "tool_call"):
                 if one_done:
