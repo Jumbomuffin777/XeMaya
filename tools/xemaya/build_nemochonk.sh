@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: 2026 Jumbomuffin777 and the XeMaya contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later
-# Builds XeMaya's NemoChonk engine: upstream Strata's strata-nemochonk SYCL port
+# Builds XeMaya's NemoChonk engine: sheigl Strata fork's strata-nemochonk SYCL port
 # (third_party/main/strata-nemochonk, MIT) for Intel Arc, as its own CMake project beside XeMaya's engine.
 #   tools/xemaya/build_nemochonk.sh [BUILD_DIR] [SYCL_TARGETS]
 # BUILD_DIR defaults to build-nemochonk. SYCL_TARGETS defaults to intel_gpu_bmg_g21,intel_gpu_bmg_g31

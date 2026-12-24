@@ -2,13 +2,15 @@
 SPDX-FileCopyrightText: 2026 Jumbomuffin777 and the XeMaya contributors
 SPDX-License-Identifier: LGPL-3.0-or-later
 -->
-# strata-nemochonk: upstream Strata's SYCL NemoChonk engine
+# strata-nemochonk: sheigl Strata fork's SYCL NemoChonk engine
 
-Source: sheigl's Strata fork, branch `feat/nemochonk-sycl`, local head
+Source: sheigl's Strata fork, branch `feat/nemochonk-sycl` at
 `b28d3f70861aa7580bde8b29ac9f5bac97c72838` ("nemochonk-sycl: move Pixtral CPU loops off the critical
-path"). That head is local-only: the GitHub branch stops at `5b74855a1`, five commits earlier, so
-this copy was taken read-only from the local clone at that commit. MIT (`LICENSE`, "2026 Niko1221 and
+path"), pushed to github.com/sheigl/Strata. MIT (`LICENSE`, "2026 Niko1221 and
 the Strata contributors").
+
+Upstream Strata (Niko1221) now has its own SYCL port (ncsy, the `.strata` pack format); this vendored
+copy is our fork's GGUF-engine SYCL port, distinct from it.
 
 ## What is here
 

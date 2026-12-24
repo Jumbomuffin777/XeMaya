@@ -16,11 +16,11 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
 - **What:** serve Unsloth NemoChonk-Nano-95B-A7B-Preview UD-Q8_K_XL (2 shards) + external MTP Q8_0 head at depth 2,
   all 14,848 routed experts in VRAM, with Pixtral vision when the mmproj sits beside the model:
   - Engine: standalone `xemaya-nemochonk` vendored Inkling-style at `third_party/main/strata-nemochonk/` from sheigl
-    Strata `feat/nemochonk-sycl` local head `b28d3f708` (127 files; `UPSTREAM.md` there lists every change), plus the
+    Strata `feat/nemochonk-sycl` head `b28d3f708` (sheigl/Strata, pushed; 127 files; `UPSTREAM.md` there lists every change), plus the
     four cherry-picks (`08a73449b`, `c93e870c7` direct; `aa4ca3ba0` Gumbel clamp and `f9dc280b4` verify-chunk
     clamp manual), the GEMV row-invariance fix from `6c43b3b37`, and the XMX-define fix stripping the `intel_gpu_`
     AOT prefix. `tools/xemaya/build_nemochonk.sh` builds it AOT `intel_gpu_bmg_g21,intel_gpu_bmg_g31`;
-    `tools/xemaya/release.sh` packs the stripped binary + its 12-lib bundle (455 MiB) as `engine/xemaya-nemochonk`.
+    the engine is built separately via that script and is not part of the release tarball.
   - Catalog/serve/tokenizer: `FAMILIES["nemochonk"]` (own `exe`, `--model`, ctx 262144, MTP/mmproj discovered in the
     shard folder or its parent; vision only when an mmproj is found); Tekken/Pixtral/`tekken-num3` in
     `tools/strata_tokenizer.py`; `serve/nemochonk.py` renders the GGUF Mistral v15 template, streams `[THINK]` /
