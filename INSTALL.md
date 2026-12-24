@@ -55,6 +55,24 @@ card on a slow link (behind the chipset, for example) is left out unless `XEMAYA
 Configs and tokenizers are written to `~/.local/share/xemaya` (`XEMAYA_HOME`). Nothing is installed outside the
 folder and that directory: removing both removes XeMaya.
 
+## NemoChonk
+
+The release includes the server, catalog and source for [@sheigl's standalone SYCL engine](third_party/main/strata-nemochonk/UPSTREAM.md).
+For this model only, install Intel oneAPI with icpx and oneMKL, CMake, Ninja and patchelf. From the extracted
+Linux release folder, after `./xemaya.sh setup`, run the following for Battlemage.
+
+```bash
+bash tools/xemaya/build_nemochonk.sh
+ln -s ../build-nemochonk/xemaya-nemochonk engine/xemaya-nemochonk
+./xemaya.sh models /path/to/your/models
+```
+
+Keep the build folder in place. The script copies runtime libraries into that local folder.
+For the generic JIT build, pass `build-nemochonk spir64` to the script. Older Arc cards remain unverified.
+Place an optional matching `mtp-*.gguf` and `mmproj-*.gguf` next to the model. The projector enables image input.
+The generated config targets two GPUs (IDs 0 and 1). Check the GPU count, IDs and context against your hardware
+before serving. The contributor's recorded runs and limitations are in [STATUS.md](xemaya/STATUS.md).
+
 ## Known limitations
 
 - **Beta.** Reference agreement is recorded for specific files, prompts and GPUs only ([README](README.md#status),

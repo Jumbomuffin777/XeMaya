@@ -8,7 +8,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 
 **Native inference for Intel Arc. Built on XeStrata. Targeting Project Maya's models.**
 
-[![Release: 0.3.1](https://img.shields.io/badge/release-0.3.1-brightgreen)](https://github.com/Jumbomuffin777/XeMaya/releases/latest)
+[![Release: 0.4.0](https://img.shields.io/badge/release-0.4.0-brightgreen)](https://github.com/Jumbomuffin777/XeMaya/releases/latest)
 [![Status: beta](https://img.shields.io/badge/status-beta-green)](xemaya/STATUS.md)
 [![Backend: SYCL / Level Zero](https://img.shields.io/badge/backend-SYCL%20%2F%20Level%20Zero-blue)](docs/XE.md)
 [![Licence: LGPL v3+](https://img.shields.io/badge/licence-LGPL--3.0--or--later-blue)](COPYING.LESSER)
@@ -22,11 +22,14 @@ DeepSeek-V4.1-Flash, with experimental support for Qwen 4 and Inkling 2 Mini. It
 including Intel XMX paths, with multi-GPU layer splitting and VRAM / RAM / SSD expert tiers.
 The engine is built on XeStrata, rather than a llama.cpp server wrapper or a CUDA compatibility layer.
 
-> **Beta (0.3.1, 2026-12-07): Linux, Intel Arc GPUs.** Reference agreement is limited to the
+> **Beta (0.4.0, 2026-12-24): Linux, Intel Arc GPUs.** Reference agreement is limited to the
 > models, prompts and hardware recorded below; it does not establish production readiness. Each release
 > build passes its host tests, CPU-device kernel parity and a clean install before it is published (its
 > release notes have the result). The GPU results below come from development builds and live services, not from
-> the 0.3.1 release build. Read the [known limitations](INSTALL.md#known-limitations) and the [0.3.1 release notes](xemaya/RELEASE-0.3.1.md).
+> the 0.4.0 release build. Read the [known limitations](INSTALL.md#known-limitations) and the [0.4.0 release notes](xemaya/RELEASE-0.4.0.md).
+
+**New in 0.4.0** — Thanks to [@sheigl](https://github.com/sheigl) for [NemoChonk-Nano-95B support](https://github.com/Jumbomuffin777/XeMaya/pull/8).
+The server and catalog are included. [Build the optional engine](INSTALL.md#nemochonk) before scanning these models.
 
 ## Install
 
@@ -65,6 +68,7 @@ the correctness oracle in tests; it is not XeMaya's backend.
 | --- | --- | --- |
 | **Qwen3.8-Flash-Next** | Inherited XeStrata path; `qwen4exp` GGUF architecture | Benchmarked on B70 + B65; tools, reasoning and drafting advertised by the catalog. Direct-tier changes made later still need a fresh GPU check. |
 | **GLM-5.3-Flash** | `glm5-next`; setup lists Maya-S v2 / S24 / XS / M / L | Maya-S v2 checked on B70 + B65 + B60; 126/128 forced tokens on the chat-agent reference. A seven-turn tool session ran through the server. This is not validation of every listed quantisation. |
+| **NemoChonk-Nano-95B** (preview) | Separate SYCL engine, Tekken tokenizer, Mistral v15 tool calls and reasoning, optional MTP and Pixtral | [Build instructions](INSTALL.md#nemochonk). The generated config defaults to two GPUs. See [@sheigl's hardware tests](https://github.com/Jumbomuffin777/XeMaya/pull/8). |
 | **Qwen 4** (Qwen4-35B-A3B), *experimental* | `qwen4exp` (its own shape) in the plain engine; MTP layer, QSA attention, Engram table, int8 K/V to 1M cells, pictures through `mmproj` + `strata-vision` | Recipes for Arc Pro B70 / B65 (1M context) and B60 (512K) with SC117's abliterated GSQ-RCO IQ3_XXS and the BF16 n-gram table ([0.3.0 notes](xemaya/RELEASE-0.3.0.md#recipes-and-speed); SC117's MTP improvements measured 2026-12-07 in the [0.3.1 notes](xemaya/RELEASE-0.3.1.md#recipes-and-speed)). Earlier: unsloth UD-Q8_K_XL on B65 against llama.cpp (a few prompts); UD-IQ4_XS on B60 for retrieval to 127K and tool calls through `--serve`. The batched prompt is not token-identical to the decode windows' prompt. The server's catalog still lists it as unsupported. See [QWEN4.md](xemaya/QWEN4.md). |
 | **Inkling 2 Mini**, *experimental* | Upstream Strata's `inkling2` engine, built by `tools/xemaya/build_inkling.sh` as `xemaya-inkling` | Logits agree with upstream's CPU backend on B65 (mean KL 0.008–0.014); Battlemage's three XMX paths are off by default. Not started by the server; contexts up to 4,096 checked. See [INKLING.md](xemaya/INKLING.md). |
 | **DeepSeek-V4.1-Flash** | `deepseek41`; compressed attention, Engram, chunked prefill and XMX attention | Coder GSQ-RCO IQ2_XXS: 16/16 forced tokens on both saved references on three GPUs. The regular (non-Coder) 384-expert IQ2_XXS file has speed results on two and three GPUs with the `0.1.0-alpha.1` build ([benchmark](xemaya/benchmarks/2026-11-10-ds41-flash-384/README.md)), without reference comparison. The server reads the model's DSML tool calls (checked against a fake engine and golden prompts, not with the model); qualified thinking and drafting are absent from the catalog. |

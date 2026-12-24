@@ -4,7 +4,15 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 -->
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-24
+
+### Added
+
+- [@sheigl](https://github.com/sheigl) contributed [NemoChonk-Nano-95B support](https://github.com/Jumbomuffin777/XeMaya/pull/8).
+  The catalog discovers the model, MTP head and Pixtral projector. The server handles Mistral v15
+  thinking and tool calls. The [standalone SYCL engine](INSTALL.md#nemochonk) builds separately.
+- GLM-5.3 now runs the three KDA short convolutions and saves their snapshots in one kernel launch
+  (thanks to [@khayashi4337](https://github.com/Jumbomuffin777/XeMaya/pull/6)). Set `STRATA_KDA_CONV3=0` for the previous path.
 
 ### Fixed
 
