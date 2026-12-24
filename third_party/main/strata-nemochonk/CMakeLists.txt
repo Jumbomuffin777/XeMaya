@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 #
 # XeMaya: standalone CMake project for the vendored SYCL NemoChonk engine
-# (third_party/main/strata-nemochonk, upstream Strata at b28d3f708; see UPSTREAM.md).
+# (third_party/main/strata-nemochonk, sheigl's Strata fork feat/nemochonk-sycl at b28d3f708; see UPSTREAM.md).
 #
 # Upstream builds engine/src/nemochonk/sycl/CMakeLists.txt inside the full engine project, which
 # provides the strata_includes / strata_spec / strata_quant targets and the SYCL compile/link flags
