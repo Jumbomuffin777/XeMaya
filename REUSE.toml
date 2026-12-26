@@ -201,6 +201,7 @@ SPDX-License-Identifier = "MIT OR Unlicense"
 path = ["third_party/main/strata-nemochonk/engine/src/nemochonk/nc_http_server.hpp",
         "third_party/main/strata-nemochonk/engine/src/nemochonk/nc_tekken.hpp",
         "third_party/main/strata-nemochonk/engine/src/nemochonk/nc_engine.hpp",
+        "third_party/main/strata-nemochonk/engine/src/nemochonk/nc_main.cpp",
         "third_party/main/strata-nemochonk/engine/src/nemochonk/sycl/nc_engine_sycl.cpp",
         "third_party/main/strata-nemochonk/engine/src/nemochonk/sycl/nc_kernels_sycl.cpp",
         "third_party/main/strata-nemochonk/engine/src/nemochonk/sycl/nc_mxfp4_xmx_sycl.cpp",
