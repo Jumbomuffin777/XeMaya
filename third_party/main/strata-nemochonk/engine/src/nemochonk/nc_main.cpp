@@ -126,6 +126,8 @@ void print_usage() {
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
+        "  --conv-cache-gb F|auto Host-RAM multi-conversation cache budget in GiB (default: auto, 0 = off)\n"
+        "  --conv-cache-slots N   Max parked conversations in host RAM (default: 8, 0 = off)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -404,7 +406,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::fflush(stdout);
                     continue;
                 }
-                eng.reset_state();
+                // XeMaya: park any outgoing text conversation before resetting for an image turn.
+                eng.reuse_prefix(nullptr, 0, err);
                 img_embs.resize(images.size());
                 img_toks.assign(images.size(), 0);
                 // Repeated pictures (a chat history resends the same image each turn): cache their embeddings.
@@ -580,7 +583,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     std::fflush(stdout);
                 }
             }
-            if (prefill_err) continue;
+            if (prefill_err) {
+                eng.mark_live_unparkable();
+                continue;
+            }
 
             const double pp_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
@@ -681,7 +687,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     }
                 }
             }
-            if (decode_err) continue;
+            if (decode_err) {
+                eng.mark_live_unparkable();
+                continue;
+            }
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();
@@ -794,6 +803,22 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--conv-cache-gb") {
+            std::string v = nx();
+            for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
+            if (v == "auto") opts.conv_cache_gib = -1.0;
+            else if (v == "off" || v == "none") opts.conv_cache_gib = 0.0;
+            else {
+                char* endp = nullptr;
+                const double dv = std::strtod(v.c_str(), &endp);
+                if (endp == v.c_str() || (endp && *endp != '\0') || !std::isfinite(dv) || dv < 0.0) {
+                    std::fprintf(stderr, "Invalid --conv-cache-gb value '%s' (expected auto, off, or >= 0 GiB)\n", v.c_str());
+                    return 2;
+                }
+                opts.conv_cache_gib = dv;
+            }
+        }
+        else if (a == "--conv-cache-slots") opts.conv_cache_slots = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
@@ -942,7 +967,8 @@ int main(int argc, char** argv) {
             }
             auto cur_prompt = make_prompt(pp_n);
             for (int rep = 0; rep < bench_repeats; ++rep) {
-                eng.reset_state();
+                // XeMaya: park any outgoing text conversation before resetting for an image turn.
+                eng.reuse_prefix(nullptr, 0, err);
                 eng.reset_stats();
                 int next_id = 0;
                 auto t0 = std::chrono::steady_clock::now();

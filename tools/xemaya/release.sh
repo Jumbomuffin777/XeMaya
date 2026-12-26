@@ -62,7 +62,7 @@ cmake -S "$work/$name" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 
 host_tests=(gguf_split_test gguf_reader_test model_spec_test segment_link_test share_rules_test split_rules_test
             suffix_drafter_test controller_test draft_policy_test conv_cache_test conversation_cache_test
-            logit_bias_test batch_groups_test)
+            nemochonk_conv_cache_test logit_bias_test batch_groups_test)
 parity=(glm5_parity ds41_parity minimax_parity)
 ninja -C "$work/build" -j"$jobs" strata strata-device "${parity[@]}" "${host_tests[@]}" > "$out/build.log" 2>&1 \
   || { tail -40 "$out/build.log"; exit 1; }
