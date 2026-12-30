@@ -11,6 +11,36 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-30: Qwen4-35B-A3B UD-Q6_K_XL tuned on 3x Arc B580 (branch `feat/qwen4-35b-q6-b580x3`)
+
+- **What changed:**
+  - **MTP-aware `--layer-split auto`** (`src/core/plain_model.cpp`): deducts the MTP layer's tensors and 2-bit draft head from the last GPU's room so `--layer-split auto` splits 40 trunk layers + MTP as `14 / 14 / 12+MTP` across 3x 12 GiB Arc B580 (`256/256` experts resident and `direct_` GPU expert planning on all three cards, 0 MB file reads; previously `13 / 14 / 13+MTP` left GPU 2 at `251/256`).
+  - **Multi-GPU batched & pipelined Qwen 4 prefill** (`src/core/plain_model.cpp`, `src/prefill/plain_prompt.cpp`, `src/prefill/plain_prompt_qwen4.cpp`, `src/prefill/plain_prompt_glm5.cpp`):
+    - wired the `hc * n_embd` stream hand-off into `prompt_chunks_qwen4` for local layer splits (previously forced through decode windows at ~47-209 tok/s);
+    - fixed `prompt_borrow` to always use dedicated `prompt_dev_` buffers when present instead of borrowing/evicting resident expert slots;
+    - skipped unused missed-expert staging/CPU buffers (`prompt_no_miss_`, ~227 MiB/GPU saved) when all local experts are GPU-resident;
+    - pipelined prompt chunks concurrently across local `direct_` stages using double-buffered `hand_host_` slots (`XEMAYA_PIPELINE_PROMPT=0` disables for A/B);
+    - collapsed the `max_t`-sliced QSA indexer key-pooling loop into `q4_idx_pool_chunk` (`src/kernels/xe/qwen4.cpp`) and parallelized host PLE table lookups (`q4_ple_rows` in `src/core/plain_qwen4.cpp`) for chunks of 64+ tokens.
+  - **Decode kernel fusion** (`src/kernels/xe/iq_kernels.cpp`, `src/kernels/xe/native_qsa.cpp`, `src/kernels/xe/qwen4.cpp`, `src/core/plain_qwen4.cpp`):
+    - enabled mode-8 `launch_native_gu_fused` and `launch_native_down_lds` for Q6_K (`14`) and Q8_0 (`8`) routed experts;
+    - fused the three `q8_1` activation quantizations in `q4_mix` (`native_qsa_rms_norm_grouped_q8_1`, `q4_hc_split_q8_1`, `q4_hc_mix_q8_1`), removing 240 kernel launches per decode token.
+- **Measured (3x Arc B580, icpx 2026.3, `--layer-split auto` with `XEMAYA_SLOW_LINK_GPUS=1`, `--kv int8`, `--mmap-experts`, `safety_guard.sh`, 100% VRAM expert hit, 0 MB file reads, no kernel messages):**
+  - **131K context (`--max-context 131072`), `--spec 3`:**
+    - `short` (26 tok): decode **118.2 tok/s** (162/184 drafts)
+    - `ctx_1024`: prefill **1,300 tok/s**, decode **95.6 tok/s**
+    - `ctx_4096` (+3K): prefill **1,905 tok/s**, decode **105.2 tok/s**
+    - `ctx_8192` (+4K): prefill **2,057 tok/s**, decode **88.0 tok/s**
+    - `ctx_16384` (+8K): prefill **2,253 tok/s**, decode **88.4 tok/s**
+    - `ctx_32768` (+16K): prefill **2,404 tok/s**, decode **96.0 tok/s**
+    - `needle_8k` (8,067 tok cold): prefill **2,302 tok/s**, decode **103.9 tok/s**, exact needle retrieval
+  - **131K context, `--spec 0` (no drafts):** `short` decode **66.7 tok/s**; `ctx_8192` prefill **2,578 tok/s**, decode **65.2 tok/s**.
+  - **192K context (`--max-context 196608`), `--spec 3`:** 100% VRAM residency on all 3 cards (`256/256`); `ctx_4096` **1,650 tok/s** prefill / **84.2 tok/s** decode; `ctx_16384` **1,819 tok/s** / **88.6 tok/s**; `ctx_32768` **1,855 tok/s** / **98.8 tok/s**; `needle_8k` **1,789 tok/s** / **102.0 tok/s**.
+  - **256K context (`--max-context 262144`), `--spec 3`:** GPU 2 reaches `250/256` experts (~171 MiB short of 100% residency due to 4x 256K KV+indexer layers + MTP + head on 12 GiB), falling back to serial prefill and disk swaps.
+- **Correctness & tests:**
+  - Exact token-for-token identity verified on `short` (128/128) and `needle_8k` (30/30) for: serial vs pipelined prefill at identical 256-token chunks (`604.6 -> 1,693.5 tok/s`, 2.80x), `STRATA_EXP_MODE=0` vs mode-8 Q6_K/Q8_0, and unfused vs fused `q4_mix`.
+  - All 16 release host + OpenCL CPU parity tests (`ctest`, including `glm5_parity`, `ds41_parity`, `minimax_parity`) passed.
+- **Unverified:** free and contrib-llvm modes with intel/llvm, Windows cross-build, remote segment (`--segment-last`), other GPU makers / smaller VRAM limits, GLM-5.3 / MiniMax pipelined prefill on real GPUs, and sustained HTTP serve load.
+
 ## 2026-12-20: NemoChonk-Nano-95B-A7B UD-Q8_K_XL in the standalone xemaya-nemochonk engine on B65+B70 (verified, with the tg@3703 caveat)
 
 - **What:** serve Unsloth NemoChonk-Nano-95B-A7B-Preview UD-Q8_K_XL (2 shards) + external MTP Q8_0 head at depth 2,
