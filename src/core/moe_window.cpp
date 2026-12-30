@@ -58,6 +58,32 @@ MoeWindow::~MoeWindow() {
     if (copy_ != nullptr) strata::gpu::stream_destroy(copy_);
 }
 
+uint64_t MoeWindow::device_bytes(const MoeWindowShape& shape) {
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    int64_t max_ff = 0;
+    bool bf16 = false;
+    for (int64_t l = 0; l < lay.n_layers; ++l) {
+        max_ff = std::max<int64_t>(max_ff, lay.native ? lay.fmt[(size_t) l].n_ff : strata::kernels::cpu::FF);
+        bf16 = bf16 || (lay.native && lay.fmt[(size_t) l].gu_type == 30);
+    }
+    const uint64_t T = (uint64_t) shape.max_t, N = (uint64_t) shape.n_embd, K = (uint64_t) shape.k;
+    const int64_t cap = (int64_t) (T * K);
+    const int64_t plan_i32 = plan_ptr_off(cap) + 4 * cap + (cap + 1) + 1;
+    Bump b;
+    (void) b.take<int32_t>(2 * ((uint64_t) plan_i32 + 16));
+    (void) b.take<float>(T * K * N);
+    (void) b.take<float>(T * K * N);
+    if (!shape.no_staging) (void) b.take<uint8_t>((uint64_t) kStagingBlobs * lay.max_blob);
+    (void) b.take<uint8_t>(T * (N / 32) * 36);
+    (void) b.take<float>(bf16 ? T * N : 0);
+    (void) b.take<uint8_t>(T * (N / 32) * 34);
+    (void) b.take<float>(T * (N / 32));
+    (void) b.take<uint8_t>(std::max<uint64_t>(
+        strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), shape.n_embd, max_ff),
+        strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), max_ff)));
+    return b.used;
+}
+
 bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std::string& err) {
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (shape.n_embd <= 0 || shape.n_embd % 256 || shape.n_expert <= 0 || shape.k < 1 || shape.k > 64 ||
@@ -114,7 +140,7 @@ bool MoeWindow::init(const MoeWindowShape& shape, const MoeWindowTier& tier, std
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
         parts_ = b.take<float>(T * K * N);
         hit_out_ = b.take<float>(T * K * N);
-        staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * lay.max_blob);
+        staging_ = shape.no_staging ? nullptr : b.take<uint8_t>((uint64_t) kStagingBlobs * lay.max_blob);
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
         nat_xf_ = b.take<float>(bf16_ ? T * N : 0);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34);
@@ -160,9 +186,14 @@ void MoeWindow::set_plan_slot(int grp) {
     sink_.ptr = reinterpret_cast<unsigned long long*>(base + ptr_off);
     sink_.ptr2 = sink_.ptr + cap;
     sink_.start2 = base + ptr_off + 4 * cap;
-    const int64_t per = sh_.groups == 2 ? kStagingBlobs / 2 : kStagingBlobs;
-    sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
-    sink_.staging_cap = per;
+    if (staging_ != nullptr) {
+        const int64_t per = sh_.groups == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+        sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
+        sink_.staging_cap = per;
+    } else {
+        sink_.staging = 0;
+        sink_.staging_cap = 0;
+    }
 }
 
 // Flag B only rises: a host function of an earlier ring may run after a later ring already raised it directly.
@@ -176,7 +207,7 @@ void MoeWindow::raise_flag(uint32_t* flag, uint32_t value) {
 void MoeWindow::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
     MoeWindow* w = (MoeWindow*) ctx;
     const uint32_t want = w->cur_ring_;
-    if (n <= 0) { raise_flag(w->h_flagB_, want); return; }
+    if (n <= 0 || w->staging_ == nullptr) { raise_flag(w->h_flagB_, want); return; }
     uint8_t* stage = (uint8_t*) w->sink_.staging;
     for (int i = 0; i < n; ++i) strata::gpu::copy_async(stage + (size_t) i * bytes, src[i], bytes, w->copy_);
     FlagSet& fs = w->flag_sets_[want % (sizeof w->flag_sets_ / sizeof w->flag_sets_[0])];
@@ -242,7 +273,7 @@ bool MoeWindow::experts(int64_t layer, uint32_t ring, int grp, int tb, int n, st
         };
         grouped(p_ptr, p_start, p_counts, cap);
         if (!segmented_) wait_flag_ge(m_flagB_, ring, cs);   // the PCIe share is in staging (DMA) or mapped
-        if (sink_.pcie_mode == 2) {                          // stage it with a copy kernel, then point at staging
+        if (sink_.pcie_mode == 2 && staging_ != nullptr) {    // stage it with a copy kernel, then point at staging
             const int64_t per = sh_.groups == 2 ? kStagingBlobs / 2 : kStagingBlobs;
             uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
             fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(layer), (int) per, cs);

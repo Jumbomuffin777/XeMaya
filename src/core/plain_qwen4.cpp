@@ -284,13 +284,25 @@ bool PlainModel::load_q4(std::string& err) {
         if (has_mtp_) n_attn = std::max(n_attn, mtp_.attn + 1);
         q4_iraw_.assign((size_t) n_attn, nullptr);
         q4_ipool_.assign((size_t) n_attn, nullptr);
+        q4_ipool_f16_.assign((size_t) n_attn, nullptr);
         for (int64_t l = lb_; l < le_ + (has_mtp_ ? 1 : 0); ++l) {
             const Block& b = l < le_ ? blocks_[(size_t) l] : mtp_;
             if (b.recurrent) continue;
+            bool pool_ok = false;
+            if (opt_.qsa_idx_f16) {
+                void* d = nullptr;
+                const size_t bytes = (size_t) std::max<uint64_t>((uint64_t) q4_max_blocks_ * ID * 2, 256);
+                pool_ok = strata::gpu::alloc_device(&d, bytes) && strata::gpu::memset(d, 0, bytes);
+                if (pool_ok) {
+                    allocs_.push_back(d);
+                    q4_ipool_f16_[(size_t) b.attn] = static_cast<uint16_t*>(d);
+                }
+            } else {
+                pool_ok = dev(&q4_ipool_[(size_t) b.attn], (uint64_t) q4_max_blocks_ * ID) &&
+                          strata::gpu::memset(q4_ipool_[(size_t) b.attn], 0, (size_t) q4_max_blocks_ * ID * 4);
+            }
             if (!dev(&q4_iraw_[(size_t) b.attn], (uint64_t) q4_iring_rows_ * ID) ||
-                !dev(&q4_ipool_[(size_t) b.attn], (uint64_t) q4_max_blocks_ * ID) ||
-                !strata::gpu::memset(q4_iraw_[(size_t) b.attn], 0, (size_t) q4_iring_rows_ * ID * 4) ||
-                !strata::gpu::memset(q4_ipool_[(size_t) b.attn], 0, (size_t) q4_max_blocks_ * ID * 4)) {
+                !strata::gpu::memset(q4_iraw_[(size_t) b.attn], 0, (size_t) q4_iring_rows_ * ID * 4) || !pool_ok) {
                 err = "plain model: no VRAM for Qwen 4's indexer keys";
                 return false;
             }
@@ -546,12 +558,19 @@ void PlainModel::q4_attention(const Block& b, int64_t a, int T, strata::gpu::Str
     k::q4_idx_pool_mean(q4_iraw_[(size_t) a], q4_iring_rows_, pos_tok, ID, r, T, q4_pmean_, cs);
     k::native_qsa_rms_norm_rope(q4_pmean_, (int) ID, b.idx_k_norm, q4_prow_, T, (int) ID, (int) s.rope_dims, eps, rs,
                                 pos_pool, cs);
-    k::q4_idx_pool_store(q4_prow_, pos_tok, ID, r, T, q4_ipool_[(size_t) a], cs);
+    if (opt_.qsa_idx_f16)
+        k::q4_idx_pool_store_f16(q4_prow_, pos_tok, ID, r, T, q4_ipool_f16_[(size_t) a], cs);
+    else
+        k::q4_idx_pool_store(q4_prow_, pos_tok, ID, r, T, q4_ipool_[(size_t) a], cs);
     // the queries: each head normed and rotated; the blocks' scores, each row's cells
     q4_proj(b.idx_q, hn_, q4_iqr_, T, false, cs);
     k::native_qsa_rms_norm_rope(q4_iqr_, (int) ID, b.idx_q_norm, q4_iq_, (int) (T * IH), (int) ID, (int) s.rope_dims,
                                 eps, rs, pos_iq, cs);
-    k::qsa_block_scores(q4_ipool_[(size_t) a], q4_dead_, q4_iq_, step_, T, q4_max_blocks_, qs, q4_scores_, cs);
+    if (opt_.qsa_idx_f16)
+        k::qsa_block_scores_f16(q4_ipool_f16_[(size_t) a], q4_dead_, q4_iq_, step_, T, q4_max_blocks_, qs, q4_scores_,
+                                cs);
+    else
+        k::qsa_block_scores(q4_ipool_[(size_t) a], q4_dead_, q4_iq_, step_, T, q4_max_blocks_, qs, q4_scores_, cs);
     k::qsa_block_topk(q4_scores_, step_, T, q4_max_blocks_, q4_cap_, qs, q4_ids_, cs);
     // the attention over each row's cells (not yet gated): the split-K kernel reads them from the pools through the
     // selection, every row in one launch.  The B60 at a 32K prompt (2026-12-05, XEMAYA_DECODE_PROFILE): the gather

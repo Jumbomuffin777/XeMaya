@@ -1442,17 +1442,48 @@ bool PlainModel::open_experts(std::string& err) {
             prompt_carve(opt_.prompt_chunk, pb_, nullptr, (uint8_t*) prompt_host_, db, hb);
         }
     }
-    const uint64_t window_b = (uint64_t) opt_.max_t * (uint64_t) s.n_expert_used * (uint64_t) s.n_embd * 4 * 3 +
-                              16 * lay.max_blob + (64ull << 20);
+    MoeWindowShape ws;
+    ws.n_embd = s.n_embd;
+    ws.n_expert = E;
+    ws.k = s.n_expert_used;
+    ws.max_t = opt_.max_t;
+    const uint64_t window_b_full = (uint64_t) opt_.max_t * (uint64_t) s.n_expert_used * (uint64_t) s.n_embd * 4 * 3 +
+                                   16 * lay.max_blob + (64ull << 20);
     // what is allocated after the tier (the products' libraries, the graphs) and the driver's margin: a 32nd of the
     // memory, 192 to 768 MiB.  Under STRATA_VRAM_LIMIT_MIB=4096 on the RX 9060 XT the peak stayed below 4 GiB with
     // 128 MiB (llm-jp Q4_K_M, Ornith Q4_K_M and GSQ-RCO 3bit, 2026-10-12), where the 768 MiB of before left 700 MiB
     // of the card unused; 768 stays above 24 GiB.
     const uint64_t reserve = opt_.reserve_mib >= 0 ? (uint64_t) opt_.reserve_mib << 20
                                                    : std::clamp<uint64_t>(total_b_ / 32, 192ull << 20, 768ull << 20);
-    const uint64_t room = free_b > window_b + reserve ? free_b - window_b - reserve : 0;
     uint64_t per_layer_b = 0;
     for (int64_t l : moe_local_) per_layer_b += lay.bytes[(size_t) l];
+    // When every local expert fits in VRAM without --vram-elastic, decode runs through MoeWindow::direct and never
+    // touches MoeWindow's PCIe miss-staging blobs (16 * max_blob).  Size window_b from the direct arena (+ 16 MiB
+    // margin) whenever all E experts plus the minimum prompt chunk fit inside free_b - reserve.
+    const char* dv = std::getenv("XEMAYA_DIRECT_EXPERTS");
+    const bool direct_ok = (dv == nullptr || std::strtol(dv, nullptr, 10) != 0) && LS > 0 && lay.native &&
+                           !opt_.vram_elastic &&
+                           (opt_.expert_slots < 0 || opt_.expert_slots / std::max<int64_t>(L, 1) >= E);
+    uint64_t window_b = window_b_full;
+    if (direct_ok && per_layer_b > 0) {
+        MoeWindowShape ws_direct = ws;
+        ws_direct.no_staging = true;
+        const uint64_t window_b_direct = MoeWindow::device_bytes(ws_direct) + (16ull << 20);
+        const uint64_t all_experts_b = per_layer_b * (uint64_t) E;
+        if (free_b > window_b_direct + reserve && all_experts_b <= free_b - window_b_direct - reserve) {
+            uint64_t min_prompt_b = 0;
+            if (opt_.prompt_chunk > 0 && prompt_host_ != nullptr) {
+                uint64_t hb_tmp = 0;
+                PromptBufs pb_tmp = pb_;
+                const bool prev = prompt_no_miss_;
+                prompt_no_miss_ = true;
+                prompt_carve(std::min<int64_t>(opt_.prompt_chunk, 16), pb_tmp, nullptr, nullptr, min_prompt_b, hb_tmp);
+                prompt_no_miss_ = prev;
+            }
+            if (all_experts_b + min_prompt_b <= free_b - window_b_direct - reserve) window_b = window_b_direct;
+        }
+    }
+    const uint64_t room = free_b > window_b + reserve ? free_b - window_b - reserve : 0;
     int64_t q = per_layer_b > 0 ? (int64_t) (room / per_layer_b) : 0;
     q = std::min<int64_t>(q, E);
     if (opt_.expert_slots >= 0) q = std::min<int64_t>(q, opt_.expert_slots / std::max<int64_t>(L, 1));
@@ -1520,12 +1551,9 @@ bool PlainModel::open_experts(std::string& err) {
         auto_prompt_chunk(q == E ? room - per_layer_b * (uint64_t) q : 0);
     // every expert has its slot and VRAM is left beside the tier: the prompt's buffers there, for the longest chunk
     // they fit (prompt_borrow then lends no slot, so the prompt reads no expert from RAM)
-    {
-        const char* dv = std::getenv("XEMAYA_DIRECT_EXPERTS");
-        bool all_q = (dv == nullptr || std::strtol(dv, nullptr, 10) != 0) && LS > 0 && lay.native && !opt_.vram_elastic;
-        for (int64_t l : moe_local_) all_q = all_q && quota[(size_t) l] == E;
-        prompt_no_miss_ = all_q;
-    }
+    bool all_q = direct_ok;
+    for (int64_t l : moe_local_) all_q = all_q && quota[(size_t) l] == E;
+    prompt_no_miss_ = all_q;
     if (q == E && opt_.prompt_chunk > 0 && prompt_host_ != nullptr) {
         const uint64_t left = room - per_layer_b * (uint64_t) q;
         for (int64_t T = opt_.prompt_chunk; T >= 16; T /= 2)
@@ -1544,16 +1572,12 @@ bool PlainModel::open_experts(std::string& err) {
         return false;
     }
 
-    MoeWindowShape ws;
-    ws.n_embd = s.n_embd;
-    ws.n_expert = E;
-    ws.k = s.n_expert_used;
-    ws.max_t = opt_.max_t;
+    ws.no_staging = all_q && (opt_.prompt_chunk == 0 || !prompt_dev_.at.empty());
     MoeWindowTier tier;
     tier.cache_base = n_slots_ > 0 ? cache_.device_slot(0) : nullptr;
     tier.blob = (int64_t) lay.max_blob;
     if (!win_.init(ws, tier, err)) return false;
-    win_.sink()->pcie_mode = 2;   // the PCIe share staged by the copy kernel inside the window (the split's timing)
+    win_.sink()->pcie_mode = ws.no_staging ? 0 : 2;   // the PCIe share staged by the copy kernel inside the window (the split's timing)
 
     disp_.pool = pool_;
     disp_.src = src_;
@@ -2203,7 +2227,9 @@ std::vector<PlainModel::StatePart> PlainModel::state_parts(int64_t tokens) const
         for (size_t i = 0; i < q4_iraw_.size(); ++i) {   // the indexer: the raw keys' ring, the blocks the tokens close
             if (q4_iraw_[i] == nullptr) continue;
             parts.push_back({q4_iraw_[i], (size_t) q4_iring_rows_ * ID * 4});
-            parts.push_back({q4_ipool_[i], (size_t) (tokens / std::max<int64_t>(1, s.idx_kpool)) * ID * 4});
+            const size_t n_blk = (size_t) (tokens / std::max<int64_t>(1, s.idx_kpool));
+            if (opt_.qsa_idx_f16) parts.push_back({q4_ipool_f16_[i], n_blk * ID * 2});
+            else parts.push_back({q4_ipool_[i], n_blk * ID * 4});
         }
     }
     // the attention layers (the MTP layer's too): the pages that hold the tokens, page by page in order (the page
@@ -2473,9 +2499,13 @@ bool PlainModel::reset(std::string& err) {
     if (q4_ring_ != nullptr)   // XeMaya, Qwen 4: the PLE conv reads zeros before the first token
         ok = ok && strata::gpu::memset(q4_ring_, 0, (size_t) (q4_ring_rows_ * q4_hc_ * s.n_embd) * 4);
     for (size_t i = 0; i < q4_iraw_.size(); ++i)
-        if (q4_iraw_[i] != nullptr)
-            ok = ok && strata::gpu::memset(q4_iraw_[i], 0, (size_t) (q4_iring_rows_ * s.idx_key_length) * 4) &&
-                 strata::gpu::memset(q4_ipool_[i], 0, (size_t) (q4_max_blocks_ * s.idx_key_length) * 4);
+        if (q4_iraw_[i] != nullptr) {
+            const bool pool_ok =
+                opt_.qsa_idx_f16
+                    ? strata::gpu::memset(q4_ipool_f16_[i], 0, (size_t) (q4_max_blocks_ * s.idx_key_length) * 2)
+                    : strata::gpu::memset(q4_ipool_[i], 0, (size_t) (q4_max_blocks_ * s.idx_key_length) * 4);
+            ok = ok && strata::gpu::memset(q4_iraw_[i], 0, (size_t) (q4_iring_rows_ * s.idx_key_length) * 4) && pool_ok;
+        }
     cur_ = -1;
     drafts_.clear();
     if (!ok) err = "plain model: resetting the state failed";

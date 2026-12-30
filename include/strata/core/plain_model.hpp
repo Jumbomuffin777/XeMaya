@@ -69,6 +69,10 @@ struct PlainOptions {
     /// --kv int8: the attention layers' K and V as int8 codes with an FP16 scale per 64 values (kv_q8.hpp), half the
     /// FP16 cache's bytes; the answers differ slightly.  Not GLM-5.3-Flash's DSA caches.
     bool kv_int8 = false;
+    /// XeMaya --qsa-idx f32|f16 (Qwen 4): store the QSA indexer's pooled block keys in FP16 instead of FP32, halving
+    /// their VRAM (16 instead of 32 MiB per attention block at 256K) and scoring bandwidth; near-tie block rankings
+    /// may differ.  Default: FP32.
+    bool qsa_idx_f16 = false;
     /// XeMaya --engram auto|ram|lock|mmap: how the Engram table's pages are kept in host memory
     /// (strata/platform/engram_table.hpp); auto: ram when MemAvailable holds the table and 16 GiB beside it.
     strata::platform::EngramPlacement engram = strata::platform::EngramPlacement::Auto;
@@ -897,6 +901,7 @@ private:
     bool q4_sel_ = false;
     int64_t q4_pos_extra_ = 0;         ///< positions a token past the (NH + NKV + 1) the stage writes: the indexer's
     std::vector<float*> q4_iraw_, q4_ipool_;
+    std::vector<uint16_t*> q4_ipool_f16_;   ///< --qsa-idx f16: FP16 pooled block keys (mutually exclusive with q4_ipool_)
     int64_t q4_iring_rows_ = 0, q4_max_blocks_ = 0, q4_cap_ = 0;
     float *q4_dead_ = nullptr, *q4_ik_ = nullptr, *q4_iqr_ = nullptr, *q4_iq_ = nullptr, *q4_pmean_ = nullptr,
           *q4_prow_ = nullptr, *q4_scores_ = nullptr;

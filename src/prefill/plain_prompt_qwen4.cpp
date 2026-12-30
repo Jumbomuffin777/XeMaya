@@ -313,6 +313,7 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                         prod(b.idx_k, P.hn, T, P.q4_ik);
                         float* iraw = q4_iraw_[(size_t) a];
                         float* ipool = q4_ipool_[(size_t) a];
+                        uint16_t* ipool16 = q4_ipool_f16_[(size_t) a];
                         const int64_t t_head = std::min<int64_t>(T, std::max<int64_t>(0, r - 1));
                         for (int64_t t0 = 0; t0 < t_head; t0 += MT) {
                             const int64_t m = std::min(MT, t_head - t0);
@@ -320,7 +321,10 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                             k::q4_idx_pool_mean(iraw, q4_iring_rows_, pos_own + t0, ID, r, m, q4_pmean_, cs);
                             k::native_qsa_rms_norm_rope(q4_pmean_, (int) ID, b.idx_k_norm, q4_prow_, (int) m, (int) ID,
                                                         (int) s.rope_dims, eps, rs, pos_first + t0, cs);
-                            k::q4_idx_pool_store(q4_prow_, pos_own + t0, ID, r, m, ipool, cs);
+                            if (opt_.qsa_idx_f16)
+                                k::q4_idx_pool_store_f16(q4_prow_, pos_own + t0, ID, r, m, ipool16, cs);
+                            else
+                                k::q4_idx_pool_store(q4_prow_, pos_own + t0, ID, r, m, ipool, cs);
                         }
                         if (T >= r) {
                             const int64_t rem = (pa + r - 1) % r;
@@ -330,9 +334,17 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                                 const int64_t first_p0 = pa + t_first - (r - 1);
                                 const int64_t blk0 = (pa + t_first) / r;
                                 k::q4_idx_pool_chunk(P.q4_ik, t_first, n_blk, ID, r, first_p0, P.q4_iqr, P.q4_ids, cs);
-                                k::native_qsa_rms_norm_rope(P.q4_iqr, (int) ID, b.idx_k_norm, ipool + blk0 * ID,
-                                                            (int) n_blk, (int) ID, (int) s.rope_dims, eps, rs,
-                                                            P.q4_ids, cs);
+                                if (opt_.qsa_idx_f16) {
+                                    // P.q4_iq holds U * IH * ID floats (unused until norm_rope below; n_blk <= U / r)
+                                    k::native_qsa_rms_norm_rope(P.q4_iqr, (int) ID, b.idx_k_norm, P.q4_iq,
+                                                                (int) n_blk, (int) ID, (int) s.rope_dims, eps, rs,
+                                                                P.q4_ids, cs);
+                                    k::q4_f32_to_f16(P.q4_iq, ipool16 + blk0 * ID, n_blk * ID, cs);
+                                } else {
+                                    k::native_qsa_rms_norm_rope(P.q4_iqr, (int) ID, b.idx_k_norm, ipool + blk0 * ID,
+                                                                (int) n_blk, (int) ID, (int) s.rope_dims, eps, rs,
+                                                                P.q4_ids, cs);
+                                }
                             }
                             const int64_t tail = std::min<int64_t>(T, r);
                             k::q4_ple_ring_store(P.q4_ik + (T - tail) * ID, iraw, q4_iring_rows_, pos_own + (T - tail),
@@ -353,8 +365,12 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                             const int64_t m = std::min(SR, T - t0);
                             const int32_t* st0 = P.steps + t0 * k::kStepCount;
                             const int64_t active = std::min<int64_t>(q4_max_blocks_, (pa + t0 + m) / r + 1);
-                            k::qsa_block_scores(ipool, q4_dead_, P.q4_iq + t0 * IH * ID, st0, m, q4_max_blocks_, qsel,
-                                                P.q4_scores, cs, active);
+                            if (opt_.qsa_idx_f16)
+                                k::qsa_block_scores_f16(ipool16, q4_dead_, P.q4_iq + t0 * IH * ID, st0, m,
+                                                        q4_max_blocks_, qsel, P.q4_scores, cs, active);
+                            else
+                                k::qsa_block_scores(ipool, q4_dead_, P.q4_iq + t0 * IH * ID, st0, m, q4_max_blocks_,
+                                                    qsel, P.q4_scores, cs, active);
                             k::qsa_block_topk(P.q4_scores, st0, m, q4_max_blocks_, q4_cap_, qsel, P.q4_ids, cs);
                             if (q4_attend_gather()) {
                                 k::q4_qsa_attend_rows(P.qcur + t0 * NH * HD, k_pool_[(size_t) a], v_pool_[(size_t) a],

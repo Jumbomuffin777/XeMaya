@@ -884,6 +884,8 @@ static void plain_usage(const std::string& arch) {
                  "  --no-pcie-split      the CPU computes every expert the VRAM tier misses\n"
                  "  --kv fp16|int8       the attention layers' K/V cache: FP16 (the default) or int8 codes with a scale\n"
                  "                       per 64 values (half the VRAM; the answers differ slightly; not GLM-5.3-Flash)\n"
+                 "  --qsa-idx f32|f16    Qwen 4's QSA indexer pooled block keys: FP32 (the default) or FP16 (half the\n"
+                 "                       VRAM and scoring bandwidth; near-tie block rankings may differ)\n"
                  "  --prefill-cpu-share S  the CPU pool's share of the prompt's experts the VRAM tier misses (0-1;\n"
                  "                       auto = from the times measured at load, the default; 0: all on the GPU)\n"
                  "  --prompt-chunk N     the prompt's most tokens a chunk through the batched products (default:\n"
@@ -1114,6 +1116,14 @@ int plain_main(int argc, char** argv) {
                 return 2;
             }
             opt.kv_int8 = v == "int8";
+        }
+        else if (a == "--qsa-idx") {   // XeMaya: Qwen 4 QSA indexer pooled block keys (f32 or f16)
+            const std::string v = next("--qsa-idx");
+            if (v != "f32" && v != "f16") {
+                std::fprintf(stderr, "strata (%s): --qsa-idx takes f32 or f16, not \"%s\"\n", arch.c_str(), v.c_str());
+                return 2;
+            }
+            opt.qsa_idx_f16 = v == "f16";
         }
         else {
             switch (option_scope(a)) {

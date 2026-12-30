@@ -79,6 +79,11 @@ void q4_idx_pool_mean(const float* ring, int64_t R, const int32_t* pos, int64_t 
 /// pooled [pos [t] / r] = rows [t] for each row whose position closes a block (pos [t] mod r == r - 1).
 void q4_idx_pool_store(const float* rows, const int32_t* pos, int64_t ID, int64_t r, int64_t T, float* pooled,
                        void* stream);
+/// --qsa-idx f16: same store converted to FP16 bits.
+void q4_idx_pool_store_f16(const float* rows, const int32_t* pos, int64_t ID, int64_t r, int64_t T, uint16_t* pooled,
+                           void* stream);
+/// Convert `n` FP32 values to FP16 bits (used to store chunk-pooled QSA indexer keys in FP16).
+void q4_f32_to_f16(const float* src, uint16_t* dst, int64_t n, void* stream);
 
 /// Chunked QSA block pooling (prompt path): computes the mean of each closed r-cell block inside ik [T][ID]
 /// starting at closing token index t_first (stride r, n_blk blocks) into out [n_blk][ID], and writes each block's

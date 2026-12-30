@@ -24,6 +24,9 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
   - **Decode kernel fusion** (`src/kernels/xe/iq_kernels.cpp`, `src/kernels/xe/native_qsa.cpp`, `src/kernels/xe/qwen4.cpp`, `src/core/plain_qwen4.cpp`):
     - enabled mode-8 `launch_native_gu_fused` and `launch_native_down_lds` for Q6_K (`14`) and Q8_0 (`8`) routed experts;
     - fused the three `q8_1` activation quantizations in `q4_mix` (`native_qsa_rms_norm_grouped_q8_1`, `q4_hc_split_q8_1`, `q4_hc_mix_q8_1`), removing 240 kernel launches per decode token.
+  - **Optional FP16 QSA indexer keys (`--qsa-idx f32|f16`) & direct-mode `MoeWindow` staging trim** (`include/strata/core/moe_window.hpp`, `src/core/moe_window.cpp`, `src/core/plain_model.cpp`, `src/core/plain_qwen4.cpp`, `src/prefill/plain_prompt_qwen4.cpp`, `src/kernels/xe/qwen4.cpp`, `src/kernels/xe/qsa_select.cpp`, `src/program/plain_generate.cpp`):
+    - added opt-in `--qsa-idx f16` (default `f32`, bit-identical when omitted) storing `q4_ipool_` in FP16 (saving 16 MiB per attention layer at 256K = 64 MiB on GPU 2, 176 MiB across 3 cards) with FP16 scoring kernel `qsa_block_scores_f16`;
+    - omitted the unused `16 * max_blob` (~53 MiB) PCIe miss-staging allocation in `MoeWindow` and sized `window_b` from the direct arena when all local experts fit in VRAM without `--vram-elastic`.
 - **Measured (3x Arc B580, icpx 2026.3, `--layer-split auto` with `XEMAYA_SLOW_LINK_GPUS=1`, `--kv int8`, `--mmap-experts`, `safety_guard.sh`, 100% VRAM expert hit, 0 MB file reads, no kernel messages):**
   - **131K context (`--max-context 131072`), `--spec 3`:**
     - `short` (26 tok): decode **118.2 tok/s** (162/184 drafts)
@@ -35,10 +38,13 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
     - `needle_8k` (8,067 tok cold): prefill **2,302 tok/s**, decode **103.9 tok/s**, exact needle retrieval
   - **131K context, `--spec 0` (no drafts):** `short` decode **66.7 tok/s**; `ctx_8192` prefill **2,578 tok/s**, decode **65.2 tok/s**.
   - **192K context (`--max-context 196608`), `--spec 3`:** 100% VRAM residency on all 3 cards (`256/256`); `ctx_4096` **1,650 tok/s** prefill / **84.2 tok/s** decode; `ctx_16384` **1,819 tok/s** / **88.6 tok/s**; `ctx_32768` **1,855 tok/s** / **98.8 tok/s**; `needle_8k` **1,789 tok/s** / **102.0 tok/s**.
-  - **256K context (`--max-context 262144`), `--spec 3`:** GPU 2 reaches `250/256` experts (~171 MiB short of 100% residency due to 4x 256K KV+indexer layers + MTP + head on 12 GiB), falling back to serial prefill and disk swaps.
+  - **256K context (`--max-context 262144`), `--spec 3`:**
+    - Default FP32 indexer / 384 MiB reserve: GPU 2 reached `250/256` experts (~171 MiB short), falling back to serial prefill and disk swaps.
+    - With `--qsa-idx f16 --vram-reserve-mib 224`: **100% VRAM residency** (`256/256`, 0 MB file reads, GPU 2 `prompt_dev_(64)`): `short` **107.8 tok/s** decode; `ctx_4096` **895 tok/s** pp / **90.9 tok/s** dec; `ctx_16384` **918 tok/s** / **85.6 tok/s**; `ctx_32768` **919 tok/s** / **98.5 tok/s**; `needle_8k` **882 tok/s** / **103.9 tok/s** (exact retrieval).
+    - With `--qsa-idx f16 --vram-reserve-mib 192`: **100% VRAM residency** (`256/256`, 0 MB file reads, GPU 0/1/2 chunks `512/256/128`): `short` **109.0 tok/s** decode; `ctx_4096` **1,260 tok/s** pp / **88.0 tok/s** dec; `ctx_16384` **1,317 tok/s** / **83.3 tok/s**; `ctx_32768` **1,325 tok/s** / **95.5 tok/s**; `needle_8k` **1,278 tok/s** / **104.2 tok/s** (30/30 bit-identical to 192K FP32).
 - **Correctness & tests:**
-  - Exact token-for-token identity verified on `short` (128/128) and `needle_8k` (30/30) for: serial vs pipelined prefill at identical 256-token chunks (`604.6 -> 1,693.5 tok/s`, 2.80x), `STRATA_EXP_MODE=0` vs mode-8 Q6_K/Q8_0, and unfused vs fused `q4_mix`.
-  - All 16 release host + OpenCL CPU parity tests (`ctest`, including `glm5_parity`, `ds41_parity`, `minimax_parity`) passed.
+  - Exact token-for-token identity verified on `short` (128/128) and `needle_8k` (30/30) for: serial vs pipelined prefill at identical 256-token chunks (`604.6 -> 1,693.5 tok/s`, 2.80x), `STRATA_EXP_MODE=0` vs mode-8 Q6_K/Q8_0, unfused vs fused `q4_mix`, and default `--qsa-idx f32` (flag omitted) at 192K.
+  - All 17 built host + GPU parity tests (`ctest`, including `qsa_parity`, `glm5_parity`, `ds41_parity`, `minimax_parity` on Arc B580) passed.
 - **Unverified:** free and contrib-llvm modes with intel/llvm, Windows cross-build, remote segment (`--segment-last`), other GPU makers / smaller VRAM limits, GLM-5.3 / MiniMax pipelined prefill on real GPUs, and sustained HTTP serve load.
 
 ## 2026-12-20: NemoChonk-Nano-95B-A7B UD-Q8_K_XL in the standalone xemaya-nemochonk engine on B65+B70 (verified, with the tg@3703 caveat)

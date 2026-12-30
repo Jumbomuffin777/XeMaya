@@ -266,6 +266,27 @@ void q4_idx_pool_store(const float* rows, const int32_t* pos, int64_t ID, int64_
     sync_if_needed(stream, ev);
 }
 
+void q4_idx_pool_store_f16(const float* rows, const int32_t* pos, int64_t ID, int64_t r, int64_t T, uint16_t* pooled,
+                           void* stream) {
+    const int64_t n = T * ID;
+    if (n <= 0) return;
+    const auto ev = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0], t = i / ID, j = i % ID;
+        const int64_t p = (int64_t) pos[t];
+        if (p % r == r - 1) pooled[(p / r) * ID + j] = sycl::bit_cast<uint16_t>(sycl::half(rows[i]));
+    });
+    sync_if_needed(stream, ev);
+}
+
+void q4_f32_to_f16(const float* src, uint16_t* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const auto ev = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0];
+        dst[i] = sycl::bit_cast<uint16_t>(sycl::half(src[i]));
+    });
+    sync_if_needed(stream, ev);
+}
+
 void q4_idx_pool_chunk(const float* ik, int64_t t_first, int64_t n_blk, int64_t ID, int64_t r, int64_t first_p0,
                        float* out, int32_t* pos_blk, void* stream) {
     const int64_t n = n_blk * ID;
