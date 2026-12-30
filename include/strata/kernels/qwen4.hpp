@@ -32,8 +32,16 @@ void q4_hc_init(const float* e, float* x, int64_t N, int64_t hc, int64_t T, void
 void q4_hc_split(const float* li, int64_t LR, int64_t hc, float scale, float* lo, float* inject, int64_t T,
                  void* stream);
 
+/// Fused q4_hc_split + q8_1 quantization of lo (LR must be a multiple of 32).
+void q4_hc_split_q8_1(const float* li, int64_t LR, int64_t hc, float scale, float* lo, float* inject, void* x_q8_1,
+                      int64_t T, void* stream);
+
 /// mixed [T][N] = (1 / hc) * sum over c of xn [t][c][n] * sigmoid(g [t][c][n]).
 void q4_hc_mix(const float* xn, const float* g, float* mixed, int64_t N, int64_t hc, int64_t T, void* stream);
+
+/// Fused q4_hc_mix + q8_1 quantization of mixed (N must be a multiple of 32).
+void q4_hc_mix_q8_1(const float* xn, const float* g, float* mixed, void* x_q8_1, int64_t N, int64_t hc, int64_t T,
+                    void* stream);
 
 /// x [t][c][n] += 2 sigmoid(inject [t][c]) * out [t][n].
 void q4_hc_combine(float* x, const float* out, const float* inject, int64_t N, int64_t hc, int64_t T, void* stream);
@@ -71,6 +79,12 @@ void q4_idx_pool_mean(const float* ring, int64_t R, const int32_t* pos, int64_t 
 /// pooled [pos [t] / r] = rows [t] for each row whose position closes a block (pos [t] mod r == r - 1).
 void q4_idx_pool_store(const float* rows, const int32_t* pos, int64_t ID, int64_t r, int64_t T, float* pooled,
                        void* stream);
+
+/// Chunked QSA block pooling (prompt path): computes the mean of each closed r-cell block inside ik [T][ID]
+/// starting at closing token index t_first (stride r, n_blk blocks) into out [n_blk][ID], and writes each block's
+/// first-cell position first_p0 + b * r into pos_blk [n_blk].
+void q4_idx_pool_chunk(const float* ik, int64_t t_first, int64_t n_blk, int64_t ID, int64_t r, int64_t first_p0,
+                       float* out, int32_t* pos_blk, void* stream);
 
 /// The MTP layer's eh_proj input: out [t][c] = [e [t] (N) | hn [t][c] (N)], a row of 2N for each token and stream.
 void q4_mtp_concat(const float* e, const float* hn, float* out, int64_t N, int64_t hc, int64_t T, void* stream);

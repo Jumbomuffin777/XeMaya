@@ -6,6 +6,7 @@
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "q8_1_finite.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_qwen4
 #include "strata/kernels/device_arch_tag.hpp"
 
@@ -25,6 +26,16 @@ void sync_if_needed(void* stream, const sycl::event& event) {
     if (!stream) core::Runtime::get().wait(event, "synchronous qwen4 kernel");
 }
 inline float sigmoidf(float v) { return 1.0f / (1.0f + sycl::exp(-v)); }
+struct Q81 { sycl::half2 ds; int8_t qs[32]; };
+static_assert(sizeof(Q81) == 36, "a q8_1 block is 36 bytes");
+inline float warp_sum(const sycl::sub_group& sg, float v) {
+    for (int o = 16; o; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+    return v;
+}
+inline float warp_max(const sycl::sub_group& sg, float v) {
+    for (int o = 16; o; o >>= 1) v = sycl::fmax(v, sycl::permute_group_by_xor(sg, v, o));
+    return v;
+}
 }  // namespace
 
 void q4_hc_init(const float* e, float* x, int64_t N, int64_t hc, int64_t T, void* stream) {
@@ -50,6 +61,36 @@ void q4_hc_split(const float* li, int64_t LR, int64_t hc, float scale, float* lo
     sync_if_needed(stream, ev);
 }
 
+void q4_hc_split_q8_1(const float* li, int64_t LR, int64_t hc, float scale, float* lo, float* inject, void* x_q8_1,
+                      int64_t T, void* stream) {
+    const int64_t n_blocks = T * (LR / 32);
+    if (n_blocks <= 0) return;
+    const int64_t W = LR + (inject != nullptr ? hc : 0);
+    auto* blocks = static_cast<Q81*>(x_q8_1);
+    constexpr int WG = 256;
+    const size_t n_groups = (size_t) ((n_blocks + 7) / 8);
+    const auto ev = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(n_groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t b = (int64_t) it.get_group(0) * 8 + (int64_t) sg.get_group_linear_id();
+            if (b >= n_blocks) return;
+            const int lane = (int) sg.get_local_linear_id();
+            const int64_t bpr = LR / 32;
+            const int64_t t = b / bpr, j = (b % bpr) * 32 + lane;
+            const float raw = scale * li[t * W + j];
+            const float v = raw * sigmoidf(raw);
+            if (lo != nullptr) lo[t * LR + j] = v;
+            const float amax = warp_max(sg, sycl::fabs(v));
+            const float sum = warp_sum(sg, v);
+            const float d = xe::q8_1_finite(amax / 127.0f);
+            blocks[b].qs[lane] = xe::q8_1_quant(v, d, amax);
+            if (lane == 0) blocks[b].ds = sycl::half2(sycl::half(d), sycl::half(xe::q8_1_finite(sum)));
+            if (inject != nullptr && (b % bpr) == 0 && lane < hc)
+                inject[t * hc + lane] = scale * li[t * W + LR + lane];
+        });
+    sync_if_needed(stream, ev);
+}
+
 void q4_hc_mix(const float* xn, const float* g, float* mixed, int64_t N, int64_t hc, int64_t T, void* stream) {
     const int64_t n = T * N;
     if (n <= 0) return;
@@ -63,6 +104,37 @@ void q4_hc_mix(const float* xn, const float* g, float* mixed, int64_t N, int64_t
         }
         mixed[i] = acc * inv;
     });
+    sync_if_needed(stream, ev);
+}
+
+void q4_hc_mix_q8_1(const float* xn, const float* g, float* mixed, void* x_q8_1, int64_t N, int64_t hc, int64_t T,
+                    void* stream) {
+    const int64_t n_blocks = T * (N / 32);
+    if (n_blocks <= 0) return;
+    const float inv = 1.0f / (float) hc;
+    auto* blocks = static_cast<Q81*>(x_q8_1);
+    constexpr int WG = 256;
+    const size_t n_groups = (size_t) ((n_blocks + 7) / 8);
+    const auto ev = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(n_groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t b = (int64_t) it.get_group(0) * 8 + (int64_t) sg.get_group_linear_id();
+            if (b >= n_blocks) return;
+            const int lane = (int) sg.get_local_linear_id();
+            const int64_t i = b * 32 + lane, t = i / N, j = i % N;
+            float acc = 0.0f;
+            for (int64_t c = 0; c < hc; ++c) {
+                const int64_t at = (t * hc + c) * N + j;
+                acc += xn[at] * sigmoidf(g[at]);
+            }
+            const float v = acc * inv;
+            mixed[i] = v;
+            const float amax = warp_max(sg, sycl::fabs(v));
+            const float sum = warp_sum(sg, v);
+            const float d = xe::q8_1_finite(amax / 127.0f);
+            blocks[b].qs[lane] = xe::q8_1_quant(v, d, amax);
+            if (lane == 0) blocks[b].ds = sycl::half2(sycl::half(d), sycl::half(xe::q8_1_finite(sum)));
+        });
     sync_if_needed(stream, ev);
 }
 
@@ -190,6 +262,22 @@ void q4_idx_pool_store(const float* rows, const int32_t* pos, int64_t ID, int64_
         const int64_t i = (int64_t) id[0], t = i / ID, j = i % ID;
         const int64_t p = (int64_t) pos[t];
         if (p % r == r - 1) pooled[(p / r) * ID + j] = rows[i];
+    });
+    sync_if_needed(stream, ev);
+}
+
+void q4_idx_pool_chunk(const float* ik, int64_t t_first, int64_t n_blk, int64_t ID, int64_t r, int64_t first_p0,
+                       float* out, int32_t* pos_blk, void* stream) {
+    const int64_t n = n_blk * ID;
+    if (n <= 0) return;
+    const float inv_r = 1.0f / (float) r;
+    const auto ev = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0], b = i / ID, j = i % ID;
+        const int64_t t = t_first + b * r;
+        float acc = 0.0f;
+        for (int64_t m = 0; m < r; ++m) acc += ik[(t - m) * ID + j];
+        out[i] = acc * inv_r;
+        if (j == 0) pos_blk[b] = (int32_t) (first_p0 + b * r);
     });
     sync_if_needed(stream, ev);
 }

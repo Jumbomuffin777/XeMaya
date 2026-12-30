@@ -462,11 +462,11 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
                      std::to_string(st->lb_) + ".." + std::to_string(st->le_ - 1);
         std::fprintf(stderr, "strata plain: a layer split: %s\n", where.c_str());
     }
-    if (q4_ && (partial || !next_.empty())) {
-        // XeMaya: Qwen 4 hands its streams (hc n_embd floats a row) from stage to stage, which the prompt path's
-        // hand-off (n_embd a row) does not carry yet: a layer split reads its prompts through the windows
+    if (q4_ && partial) {
+        // XeMaya: Qwen 4 over a remote segment link reads its prompts through the windows (local layer splits run
+        // prompt_chunks_qwen4, handing the hc * n_embd streams between stages)
         for (PlainModel* st : chain()) st->opt_.prompt_chunk = 0;
-        std::fprintf(stderr, "strata plain: Qwen 4 over a layer split: prompts are read through the decode windows\n");
+        std::fprintf(stderr, "strata plain: Qwen 4 over a segment link: prompts are read through the decode windows\n");
     }
     if (partial && ds_) {
         // DeepSeek-V4.1's cut carries more than rows in a prompt chunk (DsCarry: sections laid out by each stage's
@@ -573,7 +573,16 @@ bool PlainModel::split_auto_points(std::string& err) {
                 b += tensor_payload_bytes(*t);
         layer_b = std::max(layer_b, b);
     }
-    const bool mtp = opt_.spec >= 2 && model_->find("blk." + std::to_string(s.n_layer) + ".nextn.eh_proj.weight") != nullptr;
+    const bool mtp = seg1 == s.n_layer && opt_.spec >= 2 &&
+                     model_->find("blk." + std::to_string(s.n_layer) + ".nextn.eh_proj.weight") != nullptr;
+    uint64_t mtp_b = 0;
+    if (mtp) {
+        const std::string mp = "blk." + std::to_string(s.n_layer) + ".";
+        for (size_t k = 0; k < model_->size(); ++k)
+            for (const TensorInfo& t : model_->shard(k).tensors())
+                if (t.name.rfind(mp, 0) == 0) mtp_b += tensor_payload_bytes(t);
+        if (head > 0) mtp_b += (uint64_t) s.n_embd * (uint64_t) model_->find("output.weight")->shape[1] / 4;
+    }
     // XeMaya: a routed block's mean bytes, its experts and the rest of its weights, for the whole layers a slow-link GPU
     // takes (GLM-5.3-Flash Maya-S v2 on a B60: the largest layer at 80% of the room gave 7 layers where 10 fit, 283 of
     // 288 experts each, and the B70 and B65 kept 77% of theirs)
@@ -598,7 +607,7 @@ bool PlainModel::split_auto_points(std::string& err) {
         uint64_t free_b = f, total_b = t;
         apply_vram_limit(free_b, total_b);
         const uint64_t reserve = std::clamp<uint64_t>(total_b / 32, 192ull << 20, 768ull << 20) + (1ull << 30) +
-                                 (d == n - 1 ? head : 0);
+                                 (d == n - 1 ? head + mtp_b : 0);
         room[(size_t) d] = free_b > reserve ? (double) (free_b - reserve) : 0.0;
         // the link: the best of three 64 MiB copies from pinned host memory
         constexpr size_t kProbe = 64ull << 20;
@@ -656,9 +665,8 @@ bool PlainModel::split_auto_points(std::string& err) {
         if (!slow) { fast_room += room[(size_t) d]; continue; }
         // whole blocks at their mean size (experts and the rest of the block) in 97% of the room; without that mean, a
         // fifth of the room for the blocks' own weights, K/V and buffers (the RTX 4070's tier took 8.4 of 9.6 GiB)
-        const int64_t whole = (block_mean > 0 ? (int64_t) (room[(size_t) d] * 0.97 / block_mean)
-                                              : (int64_t) (room[(size_t) d] * 0.8 / (double) layer_b)) -
-                              (d == n - 1 && mtp ? 1 : 0);
+        const int64_t whole = block_mean > 0 ? (int64_t) (room[(size_t) d] * 0.97 / block_mean)
+                                             : (int64_t) (room[(size_t) d] * 0.8 / (double) layer_b);
         count[(size_t) d] = std::clamp<int64_t>(whole, 1, left - 1);
         left -= count[(size_t) d];
     }
@@ -1166,7 +1174,7 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     take(b.src, TK * 4); take(b.slot, TK * 4); take(b.bounds, (E + 1) * 4); take(b.entry, TK * 4);
     take(b.dq_gu, f16 * (uint64_t) PromptBufs::kGroup * (uint64_t) b.gu_elems * 2);
     take(b.dq_d, f16 * (uint64_t) PromptBufs::kGroup * (uint64_t) b.d_elems * 2);
-    take(b.stage, 2 * (uint64_t) PromptBufs::kGroup * lay.max_blob);   // two halves: one copied while one is read
+    take(b.stage, prompt_no_miss_ ? 0 : 2 * (uint64_t) PromptBufs::kGroup * lay.max_blob);   // two halves: one copied while one is read
     // the int8 activations: values, then a scale and a sum per 32 (iq_mmq_act_bytes); twice as many where a product
     // reads them with every block repeated (Q2_K, iq_mmq_type_dup), and a second copy of the routed rows for a layer
     // whose gate and up differ in that
@@ -1192,7 +1200,7 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
     take(b.identity, std::max(TK, U) * 4);   // a dense product's T rows too (a dense model routes none)
     take(b.wtab, E * sizeof(void*)); take(b.rbounds, (2 * E + 2) * 4); take(b.dense_bounds, 2 * sizeof(int32_t));
     // the CPU's share of the missed experts (plain_prompt.cpp): at most a window's tokens an expert, so 8 E rows
-    b.cpu_cap = std::min<int64_t>((int64_t) TK, (int64_t) k::cpu::MAXT * (int64_t) E);
+    b.cpu_cap = prompt_no_miss_ ? 0 : std::min<int64_t>((int64_t) TK, (int64_t) k::cpu::MAXT * (int64_t) E);
     take(b.cpu, (uint64_t) b.cpu_cap * N * 4); take(b.cpu_row, (uint64_t) b.cpu_cap * 4);
     take(b.gemm_scratch, (uint64_t) b.gemm_elems * 2);
     if (glm_) {   // plain_prompt_glm5.cpp
@@ -1512,6 +1520,12 @@ bool PlainModel::open_experts(std::string& err) {
         auto_prompt_chunk(q == E ? room - per_layer_b * (uint64_t) q : 0);
     // every expert has its slot and VRAM is left beside the tier: the prompt's buffers there, for the longest chunk
     // they fit (prompt_borrow then lends no slot, so the prompt reads no expert from RAM)
+    {
+        const char* dv = std::getenv("XEMAYA_DIRECT_EXPERTS");
+        bool all_q = (dv == nullptr || std::strtol(dv, nullptr, 10) != 0) && LS > 0 && lay.native && !opt_.vram_elastic;
+        for (int64_t l : moe_local_) all_q = all_q && quota[(size_t) l] == E;
+        prompt_no_miss_ = all_q;
+    }
     if (q == E && opt_.prompt_chunk > 0 && prompt_host_ != nullptr) {
         const uint64_t left = room - per_layer_b * (uint64_t) q;
         for (int64_t T = opt_.prompt_chunk; T >= 16; T /= 2)
@@ -1519,6 +1533,9 @@ bool PlainModel::open_experts(std::string& err) {
                 for (uint8_t* p : prompt_dev_.at) allocs_.push_back(p);
                 break;
             }
+        if (prompt_dev_.at.empty()) prompt_no_miss_ = false;
+    } else {
+        prompt_no_miss_ = false;
     }
     res_.assign((size_t) (L * E), -1);
     heat_.assign((size_t) (L * E), 0.0);

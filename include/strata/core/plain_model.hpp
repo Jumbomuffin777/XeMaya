@@ -398,6 +398,8 @@ private:
     /// pinned: a layer split's prompt rows in and out, up to prompt_chunk of them (each stage reads them in chunks of
     /// its own, as long as its tier lends the buffers for)
     float* hand_host_ = nullptr;
+    float* hand_out_base_ = nullptr;   ///< pipelined prompt_split: active double-buffer slot inside hand_host_
+    bool prompt_no_miss_ = false;      ///< all local experts fit in VRAM with direct_ (skip prompt staging/CPU bufs)
     float* enc_out_ = nullptr;   ///< encode's rows (host): prompt_chunks writes every row there, normed, no logits
     bool in_ram_ = false;              ///< the experts in pinned RAM (an arena), else read in place
     bool level_zero_ = false;
