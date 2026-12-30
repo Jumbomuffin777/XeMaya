@@ -41,11 +41,14 @@
 #include "strata/kernels/qwen4.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace strata::core {
 namespace {
@@ -281,13 +284,25 @@ bool PlainModel::load_q4(std::string& err) {
         if (has_mtp_) n_attn = std::max(n_attn, mtp_.attn + 1);
         q4_iraw_.assign((size_t) n_attn, nullptr);
         q4_ipool_.assign((size_t) n_attn, nullptr);
+        q4_ipool_f16_.assign((size_t) n_attn, nullptr);
         for (int64_t l = lb_; l < le_ + (has_mtp_ ? 1 : 0); ++l) {
             const Block& b = l < le_ ? blocks_[(size_t) l] : mtp_;
             if (b.recurrent) continue;
+            bool pool_ok = false;
+            if (opt_.qsa_idx_f16) {
+                void* d = nullptr;
+                const size_t bytes = (size_t) std::max<uint64_t>((uint64_t) q4_max_blocks_ * ID * 2, 256);
+                pool_ok = strata::gpu::alloc_device(&d, bytes) && strata::gpu::memset(d, 0, bytes);
+                if (pool_ok) {
+                    allocs_.push_back(d);
+                    q4_ipool_f16_[(size_t) b.attn] = static_cast<uint16_t*>(d);
+                }
+            } else {
+                pool_ok = dev(&q4_ipool_[(size_t) b.attn], (uint64_t) q4_max_blocks_ * ID) &&
+                          strata::gpu::memset(q4_ipool_[(size_t) b.attn], 0, (size_t) q4_max_blocks_ * ID * 4);
+            }
             if (!dev(&q4_iraw_[(size_t) b.attn], (uint64_t) q4_iring_rows_ * ID) ||
-                !dev(&q4_ipool_[(size_t) b.attn], (uint64_t) q4_max_blocks_ * ID) ||
-                !strata::gpu::memset(q4_iraw_[(size_t) b.attn], 0, (size_t) q4_iring_rows_ * ID * 4) ||
-                !strata::gpu::memset(q4_ipool_[(size_t) b.attn], 0, (size_t) q4_max_blocks_ * ID * 4)) {
+                !strata::gpu::memset(q4_iraw_[(size_t) b.attn], 0, (size_t) q4_iring_rows_ * ID * 4) || !pool_ok) {
                 err = "plain model: no VRAM for Qwen 4's indexer keys";
                 return false;
             }
@@ -425,15 +440,22 @@ void PlainModel::q4_proj(const W& w, const float* x, float* y, int T, bool quant
 void PlainModel::q4_mix(const Block::Hc& h, float* inject, int T, strata::gpu::Stream cs) {
     const int64_t N = spec_.n_embd, HC = q4_hc_;
     const float eps = (float) spec_.rms_eps;
-    k::native_qsa_rms_norm_grouped(xw_, h.norm, q4_xn_, (int) N, (int) HC, (int) (T * HC), eps, cs);
+    const bool q8_down = h.down_inject.type != kBF16 && h.down_inject.type != kF32 && T <= 8;
+    if (q8_down)
+        k::native_qsa_rms_norm_grouped_q8_1(xw_, h.norm, q4_xn_, xq_, (int) N, (int) HC, (int) (T * HC), eps, cs);
+    else
+        k::native_qsa_rms_norm_grouped(xw_, h.norm, q4_xn_, (int) N, (int) HC, (int) (T * HC), eps, cs);
     q4_fine(8, cs);
-    q4_proj(h.down_inject, q4_xn_, q4_li_, T, true, cs);
+    q4_proj(h.down_inject, q4_xn_, q4_li_, T, !q8_down, cs);
     q4_fine(9, cs);
-    k::q4_hc_split(q4_li_, q4_lr_, HC, 1.0f / (float) HC, q4_lo_, inject, T, cs);
-    q4_proj(h.up, q4_lo_, q4_g_, T, true, cs);
+    const bool q8_up = h.up.type != kBF16 && h.up.type != kF32 && T <= 8 && q4_lr_ % 32 == 0 && HC <= 32;
+    if (q8_up)
+        k::q4_hc_split_q8_1(q4_li_, q4_lr_, HC, 1.0f / (float) HC, nullptr, inject, xq_, T, cs);
+    else
+        k::q4_hc_split(q4_li_, q4_lr_, HC, 1.0f / (float) HC, q4_lo_, inject, T, cs);
+    q4_proj(h.up, q4_lo_, q4_g_, T, !q8_up, cs);
     q4_fine(10, cs);
-    k::q4_hc_mix(q4_xn_, q4_g_, hn_, N, HC, T, cs);
-    k::native_quantize_q8_1(hn_, xq_, (int) N, T, cs);   // the sub-layer's products that take q8_1 read it
+    k::q4_hc_mix_q8_1(q4_xn_, q4_g_, hn_, xq_, N, HC, T, cs);   // hn_ and its q8_1 in one launch
     q4_fine(11, cs);
 }
 
@@ -536,12 +558,19 @@ void PlainModel::q4_attention(const Block& b, int64_t a, int T, strata::gpu::Str
     k::q4_idx_pool_mean(q4_iraw_[(size_t) a], q4_iring_rows_, pos_tok, ID, r, T, q4_pmean_, cs);
     k::native_qsa_rms_norm_rope(q4_pmean_, (int) ID, b.idx_k_norm, q4_prow_, T, (int) ID, (int) s.rope_dims, eps, rs,
                                 pos_pool, cs);
-    k::q4_idx_pool_store(q4_prow_, pos_tok, ID, r, T, q4_ipool_[(size_t) a], cs);
+    if (opt_.qsa_idx_f16)
+        k::q4_idx_pool_store_f16(q4_prow_, pos_tok, ID, r, T, q4_ipool_f16_[(size_t) a], cs);
+    else
+        k::q4_idx_pool_store(q4_prow_, pos_tok, ID, r, T, q4_ipool_[(size_t) a], cs);
     // the queries: each head normed and rotated; the blocks' scores, each row's cells
     q4_proj(b.idx_q, hn_, q4_iqr_, T, false, cs);
     k::native_qsa_rms_norm_rope(q4_iqr_, (int) ID, b.idx_q_norm, q4_iq_, (int) (T * IH), (int) ID, (int) s.rope_dims,
                                 eps, rs, pos_iq, cs);
-    k::qsa_block_scores(q4_ipool_[(size_t) a], q4_dead_, q4_iq_, step_, T, q4_max_blocks_, qs, q4_scores_, cs);
+    if (opt_.qsa_idx_f16)
+        k::qsa_block_scores_f16(q4_ipool_f16_[(size_t) a], q4_dead_, q4_iq_, step_, T, q4_max_blocks_, qs, q4_scores_,
+                                cs);
+    else
+        k::qsa_block_scores(q4_ipool_[(size_t) a], q4_dead_, q4_iq_, step_, T, q4_max_blocks_, qs, q4_scores_, cs);
     k::qsa_block_topk(q4_scores_, step_, T, q4_max_blocks_, q4_cap_, qs, q4_ids_, cs);
     // the attention over each row's cells (not yet gated): the split-K kernel reads them from the pools through the
     // selection, every row in one launch.  The B60 at a 32K prompt (2026-12-05, XEMAYA_DECODE_PROFILE): the gather
@@ -600,34 +629,62 @@ bool PlainModel::q4_ple_rows(const int32_t* tokens, int64_t T, int64_t pos, floa
     const uint64_t* mul = s.engram_multipliers.data();   // one module (ple.layers has one entry in Qwen 4)
     const uint64_t* vocab = s.engram_vocab.data();
     const uint64_t* off = s.engram_offsets.data();
-    for (int64_t t = 0; t < T; ++t) {
-        const int64_t p = pos + t;
-        int64_t ctx[16];
-        ctx[0] = h_q4tok_[p];
-        bool cut = false;
-        for (int64_t j = 1; j < ng; ++j) {   // a missing predecessor reads as the end of text, and cuts the rest
-            const int64_t q = p - j;
-            const int64_t tk = cut || q < 0 ? -1 : (int64_t) h_q4tok_[q];
-            cut = cut || tk < 0 || tk == eos;
-            ctx[j] = cut ? eos : tk;
-        }
-        float* dst = dst_rows + (size_t) t * (size_t) (NHd * HD);
-        for (int64_t n = 2; n <= ng; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * mul[0];
-            for (int64_t j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * mul[j];
-            for (int64_t g = 0; g < per; ++g) {
-                const int64_t h = (n - 2) * per + g;
-                const uint64_t row = mixed % vocab[h] + off[h];
-                if (row >= q4_tab_rows_ ||
-                    !k::cpu::native_row_to_float(q4_tab_type_, q4_tab_ + (size_t) row * q4_tab_row_, dst + h * HD,
-                                                 HD)) {
-                    err = "plain model: a PLE table row could not be read";
-                    return false;
+    auto run_range = [&](int64_t t_begin, int64_t t_end) -> bool {
+        for (int64_t t = t_begin; t < t_end; ++t) {
+            const int64_t p = pos + t;
+            int64_t ctx[16];
+            ctx[0] = h_q4tok_[p];
+            bool cut = false;
+            for (int64_t j = 1; j < ng; ++j) {   // a missing predecessor reads as the end of text, and cuts the rest
+                const int64_t q = p - j;
+                const int64_t tk = cut || q < 0 ? -1 : (int64_t) h_q4tok_[q];
+                cut = cut || tk < 0 || tk == eos;
+                ctx[j] = cut ? eos : tk;
+            }
+            float* dst = dst_rows + (size_t) t * (size_t) (NHd * HD);
+            for (int64_t n = 2; n <= ng; ++n) {
+                uint64_t mixed = (uint64_t) ctx[0] * mul[0];
+                for (int64_t j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * mul[j];
+                for (int64_t g = 0; g < per; ++g) {
+                    const int64_t h = (n - 2) * per + g;
+                    const uint64_t row = mixed % vocab[h] + off[h];
+                    if (row >= q4_tab_rows_ ||
+                        !k::cpu::native_row_to_float(q4_tab_type_, q4_tab_ + (size_t) row * q4_tab_row_, dst + h * HD,
+                                                     HD))
+                        return false;
+                    if (q4_tab_scale_ != 1.0f)
+                        for (int64_t d = 0; d < HD; ++d) dst[h * HD + d] *= q4_tab_scale_;
                 }
-                if (q4_tab_scale_ != 1.0f)
-                    for (int64_t d = 0; d < HD; ++d) dst[h * HD + d] *= q4_tab_scale_;
             }
         }
+        return true;
+    };
+    const unsigned hc = std::thread::hardware_concurrency();
+    const int n_threads = T >= 64 ? (int) std::clamp<unsigned>(hc > 0 ? hc / 2 : 4, 1, 8) : 1;
+    if (n_threads <= 1) {
+        if (!run_range(0, T)) {
+            err = "plain model: a PLE table row could not be read";
+            return false;
+        }
+        return true;
+    }
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> workers;
+    workers.reserve((size_t) (n_threads - 1));
+    for (int ti = 0; ti < n_threads; ++ti) {
+        const int64_t a = T * ti / n_threads, b = T * (ti + 1) / n_threads;
+        if (ti + 1 == n_threads) {
+            if (!run_range(a, b)) failed.store(true, std::memory_order_relaxed);
+        } else {
+            workers.emplace_back([&, a, b] {
+                if (!run_range(a, b)) failed.store(true, std::memory_order_relaxed);
+            });
+        }
+    }
+    for (auto& w : workers) w.join();
+    if (failed.load(std::memory_order_relaxed)) {
+        err = "plain model: a PLE table row could not be read";
+        return false;
     }
     return true;
 }

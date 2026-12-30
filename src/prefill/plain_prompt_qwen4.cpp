@@ -58,11 +58,6 @@ constexpr int kF32 = 0, kBF16 = 30;
 
 bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits,
                                      std::string& err, int64_t c_begin, int64_t c_end, const float* hand_in) {
-    (void) hand_in;
-    if (!first() || !last()) {   // load() sends a layer split's prompts through the windows
-        err = "plain prompt: Qwen 4's prompt path runs on one GPU";
-        return false;
-    }
     PromptBufs& P = pb_;
     const ModelSpec& s = spec_;
     const int64_t N = s.n_embd, NH = s.n_head, HD = s.key_length, NKV = nkv_, HV = s.ssm_dt_rank, HK = s.ssm_n_group;
@@ -136,18 +131,22 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
         const int64_t L = n_moe_;
         std::vector<int32_t> routes(disp_.usage.empty() ? 0 : (size_t) (L * P.T * K));
         const int64_t c_last = std::min(n, c_end);
+        float* hbase = hand_out_base_ != nullptr ? hand_out_base_ : hand_host_;
+        if (!first())   // the streams handed on, into this stage's own pinned memory (and its streams out from there)
+            std::memcpy(hbase, hand_in, (size_t) ((c_last - c_begin) * D) * 4);
         for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
             const int64_t T = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
             chunk_T = T;
+            float* hand = hbase != nullptr ? hbase + (c0 - c_begin) * D : nullptr;
             // device positions in q4_pos: each row's own, the indexer heads' (T IH), each row's block's first cell
             int32_t* pos_own = P.q4_pos;
             int32_t* pos_iq = P.q4_pos + T;
             int32_t* pos_first = pos_iq + T * IH;
             // the rows' staging at positions a0 .. a0 + T - 1 (the trunk's, or the MTP layer's a cell ahead)
-            auto stage_rows = [&](int64_t a0, const int32_t* toks) {
+            auto stage_rows = [&](int64_t a0, const int32_t* toks, bool need_emb) {
                 for (int64_t t = 0; t < T; ++t) {
                     const int32_t tok = toks[t];
-                    if (tok < 0 || tok >= n_vocab_ || !embed(tok, a0 + t, P.emb + t * N)) {
+                    if (tok < 0 || tok >= n_vocab_ || (need_emb && !embed(tok, a0 + t, P.emb + t * N))) {
                         err = "plain prompt: a token is out of the vocabulary";
                         return false;
                     }
@@ -158,7 +157,7 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                     for (int64_t h = 0; h < IH; ++h) P.h_q4pos[T + t * IH + h] = (int32_t) (a0 + t);
                     P.h_q4pos[T + T * IH + t] = (int32_t) std::max<int64_t>(0, a0 + t - (r > 0 ? r - 1 : 0));
                 }
-                if (!strata::gpu::copy_async(P.x, P.emb, (size_t) (T * N) * 4, cs) ||
+                if ((need_emb && !strata::gpu::copy_async(P.x, P.emb, (size_t) (T * N) * 4, cs)) ||
                     !strata::gpu::copy_async(P.steps, P.h_steps, (size_t) (T * k::kStepCount) * 4, cs) ||
                     !strata::gpu::copy_async(P.pos_q, P.h_pos, (size_t) (T * NH) * 4, cs) ||
                     !strata::gpu::copy_async(P.pos_k, P.h_pos + T * NH, (size_t) (T * NKV) * 4, cs) ||
@@ -168,7 +167,7 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                 }
                 return true;
             };
-            if (!stage_rows(p0, tokens + c0)) return false;
+            if (!stage_rows(p0, tokens + c0, first())) return false;
             // the tokens into the sequence's, and the PLE's table rows (the host's hash), for the chunk
             if (!q4_ple_rows(tokens + c0, T, p0, P.h_q4ple, err)) return false;
             if (q4_tab_ != nullptr &&
@@ -182,7 +181,12 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                 err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                 return false;
             }
-            k::q4_hc_init(P.x, P.q4_xs, N, HC, T, cs);   // the streams start as copies of the embedding
+            if (first()) {
+                k::q4_hc_init(P.x, P.q4_xs, N, HC, T, cs);   // the streams start as copies of the embedding
+            } else if (!strata::gpu::copy_async(P.q4_xs, hand, (size_t) (T * D) * 4, cs)) {
+                err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
+                return false;
+            }
             // a mixer: the streams normed, down_inject, SiLU, up, the gated mean into hn (and its FP16 copy)
             auto mix = [&](const Block::Hc& h, float* inject) {
                 k::native_qsa_rms_norm_grouped(P.q4_xs, h.norm, P.q4_xn, (int) N, (int) HC, (int) (T * HC), eps, cs);
@@ -227,7 +231,7 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                     }
                     std::vector<int32_t> next((size_t) T);
                     for (int64_t t = 0; t < T; ++t) next[(size_t) t] = c0 + t + 1 < n ? tokens[c0 + t + 1] : tokens[n - 1];
-                    if (!stage_rows(p0 + 1, next.data())) return false;
+                    if (!stage_rows(p0 + 1, next.data(), true)) return false;
                     k::native_qsa_rms_norm_weighted(P.x, mtp_enorm_, P.hn, (int) N, (int) T, eps, cs);
                     k::q4_mtp_concat(P.hn, P.q4_xn, P.q4_mtpin, N, HC, T, cs);
                     prod(mtp_eh_, P.q4_mtpin, T * HC, P.q4_xs);
@@ -302,18 +306,49 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                         }
                     };
                     if (q4_sel_) {
-                        // QSA (q4_attention): the raw keys into their ring and each block they close pooled, normed,
-                        // rotated and stored, a slice of max_t rows at a time (the ring holds max_t + ratio rows)
+                        // QSA (q4_attention): raw keys into their ring and each closed block pooled, normed, rotated
+                        // and stored.  The first r - 1 tokens go through the ring (closing any block straddling the
+                        // previous chunk); all remaining closed blocks lie wholly in P.q4_ik and pool in one launch
+                        // directly into ipool, then the last min(T, r) raw keys update the ring for the next chunk.
                         prod(b.idx_k, P.hn, T, P.q4_ik);
                         float* iraw = q4_iraw_[(size_t) a];
                         float* ipool = q4_ipool_[(size_t) a];
-                        for (int64_t t0 = 0; t0 < T; t0 += MT) {
-                            const int64_t m = std::min(MT, T - t0);
+                        uint16_t* ipool16 = q4_ipool_f16_[(size_t) a];
+                        const int64_t t_head = std::min<int64_t>(T, std::max<int64_t>(0, r - 1));
+                        for (int64_t t0 = 0; t0 < t_head; t0 += MT) {
+                            const int64_t m = std::min(MT, t_head - t0);
                             k::q4_ple_ring_store(P.q4_ik + t0 * ID, iraw, q4_iring_rows_, pos_own + t0, ID, m, cs);
                             k::q4_idx_pool_mean(iraw, q4_iring_rows_, pos_own + t0, ID, r, m, q4_pmean_, cs);
                             k::native_qsa_rms_norm_rope(q4_pmean_, (int) ID, b.idx_k_norm, q4_prow_, (int) m, (int) ID,
                                                         (int) s.rope_dims, eps, rs, pos_first + t0, cs);
-                            k::q4_idx_pool_store(q4_prow_, pos_own + t0, ID, r, m, ipool, cs);
+                            if (opt_.qsa_idx_f16)
+                                k::q4_idx_pool_store_f16(q4_prow_, pos_own + t0, ID, r, m, ipool16, cs);
+                            else
+                                k::q4_idx_pool_store(q4_prow_, pos_own + t0, ID, r, m, ipool, cs);
+                        }
+                        if (T >= r) {
+                            const int64_t rem = (pa + r - 1) % r;
+                            const int64_t t_first = (r - 1) + (r - 1 - rem);
+                            const int64_t n_blk = t_first < T ? (T - 1 - t_first) / r + 1 : 0;
+                            if (n_blk > 0) {
+                                const int64_t first_p0 = pa + t_first - (r - 1);
+                                const int64_t blk0 = (pa + t_first) / r;
+                                k::q4_idx_pool_chunk(P.q4_ik, t_first, n_blk, ID, r, first_p0, P.q4_iqr, P.q4_ids, cs);
+                                if (opt_.qsa_idx_f16) {
+                                    // P.q4_iq holds U * IH * ID floats (unused until norm_rope below; n_blk <= U / r)
+                                    k::native_qsa_rms_norm_rope(P.q4_iqr, (int) ID, b.idx_k_norm, P.q4_iq,
+                                                                (int) n_blk, (int) ID, (int) s.rope_dims, eps, rs,
+                                                                P.q4_ids, cs);
+                                    k::q4_f32_to_f16(P.q4_iq, ipool16 + blk0 * ID, n_blk * ID, cs);
+                                } else {
+                                    k::native_qsa_rms_norm_rope(P.q4_iqr, (int) ID, b.idx_k_norm, ipool + blk0 * ID,
+                                                                (int) n_blk, (int) ID, (int) s.rope_dims, eps, rs,
+                                                                P.q4_ids, cs);
+                                }
+                            }
+                            const int64_t tail = std::min<int64_t>(T, r);
+                            k::q4_ple_ring_store(P.q4_ik + (T - tail) * ID, iraw, q4_iring_rows_, pos_own + (T - tail),
+                                                 ID, tail, cs);
                         }
                         // the queries normed and rotated; the blocks' scores (up to the slice's last block), each
                         // row's cells and the attention over them (q4_qsa_attend_rows: qsa_attend_step's arithmetic
@@ -330,8 +365,12 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                             const int64_t m = std::min(SR, T - t0);
                             const int32_t* st0 = P.steps + t0 * k::kStepCount;
                             const int64_t active = std::min<int64_t>(q4_max_blocks_, (pa + t0 + m) / r + 1);
-                            k::qsa_block_scores(ipool, q4_dead_, P.q4_iq + t0 * IH * ID, st0, m, q4_max_blocks_, qsel,
-                                                P.q4_scores, cs, active);
+                            if (opt_.qsa_idx_f16)
+                                k::qsa_block_scores_f16(ipool16, q4_dead_, P.q4_iq + t0 * IH * ID, st0, m,
+                                                        q4_max_blocks_, qsel, P.q4_scores, cs, active);
+                            else
+                                k::qsa_block_scores(ipool, q4_dead_, P.q4_iq + t0 * IH * ID, st0, m, q4_max_blocks_,
+                                                    qsel, P.q4_scores, cs, active);
                             k::qsa_block_topk(P.q4_scores, st0, m, q4_max_blocks_, q4_cap_, qsel, P.q4_ids, cs);
                             if (q4_attend_gather()) {
                                 k::q4_qsa_attend_rows(P.qcur + t0 * NH * HD, k_pool_[(size_t) a], v_pool_[(size_t) a],
@@ -368,11 +407,10 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                 mark(0);
                 k::f32_gemm_rows(P.hn, N, b.router, P.rlog, E, N, E, T, cs);
                 k::router_top10(P.rlog, (int) T, (int) E, (int) K, P.ids, P.w, cs);
-                prefill::to_f16(P.hn, P.x16, T * N, cs);   // prompt_routed's FP16 rows (and the shared expert's)
                 prod(b.sh_gate, P.hn, T, P.sh_gate);
                 prod(b.sh_up, P.hn, T, P.sh_up);
                 k::f32_gemm_rows(P.hn, N, b.sh_gate_inp, P.sh_g, 1, N, 1, T, cs);
-                prefill::to_f16(P.hn, P.x16, T * N, cs);   // (prod may have taken x16 for another FP16 copy)
+                if (!P.int8) prefill::to_f16(P.hn, P.x16, T * N, cs);   // prompt_routed's FP16 rows (only when !int8)
                 const int64_t ml = is_mtp ? n_moe_ - 1 : s.moe_index(l);
                 PromptRouted rst;
                 if (!prompt_routed(ml, T, cpu_share, routes.empty() ? nullptr : routes.data() + ml * P.T * K,
@@ -384,7 +422,14 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
                 k::q4_hc_combine(P.q4_xs, P.moe_out, P.q4_injf, N, HC, T, cs);
                 mark(5);
             }
-            if (!mtp_chunk) last_logits();
+            if (!last()) {   // the streams to the next stage
+                if (!strata::gpu::copy_async(hand, P.q4_xs, (size_t) (T * D) * 4, cs)) {
+                    err = std::string("plain prompt: the rows to the next GPU: ") + strata::gpu::last_error();
+                    return false;
+                }
+            } else if (!mtp_chunk) {
+                last_logits();
+            }
             if (!routes.empty()) {   // the counts start from the prompt's routing (seed_usage), as plain_prompt.cpp's
                 for (int64_t ml : moe_local_)
                     for (int64_t i = 0; i < T * K; ++i)
@@ -403,14 +448,17 @@ bool PlainModel::prompt_chunks_qwen4(const int32_t* tokens, int64_t n, int64_t p
         err = std::string("plain prompt: ") + strata::gpu::last_error();
         return false;
     }
+    if (profile)
+        std::fprintf(stderr, "strata plain: Qwen 4 prompt (blocks %lld..%lld, %lld tokens): mixers %.1f ms, GDN %.1f, "
+                             "attention %.1f, router and grouping %.1f, experts %.1f, shared and combine %.1f, PLE %.1f, "
+                             "head and MTP input %.1f\n", (long long) lb_, (long long) le_ - 1,
+                     (long long) (std::min(n, c_end) - c_begin),
+                     stage_ms[0], stage_ms[1], stage_ms[2], stage_ms[3], stage_ms[4], stage_ms[5], stage_ms[6],
+                     stage_ms[7]);
     if (c_end < n) return true;
     windows_ += (n + opt_.max_t - 1) / opt_.max_t;
     mtp_h_set_ = has_mtp_ && pos + n < opt_.max_cells;   // the trunk's last row is in mtp_h_ for spec_start
-    if (profile)
-        std::fprintf(stderr, "strata plain: Qwen 4 prompt of %lld tokens: mixers %.1f ms, GDN %.1f, attention %.1f, "
-                             "router and grouping %.1f, experts %.1f, shared and combine %.1f, PLE %.1f, head and MTP "
-                             "input %.1f\n", (long long) n, stage_ms[0], stage_ms[1], stage_ms[2], stage_ms[3],
-                     stage_ms[4], stage_ms[5], stage_ms[6], stage_ms[7]);
+    if (!last()) return true;
     *out = ((volatile int32_t*) h_out_)[0];
     if (logits != nullptr && !strata::gpu::copy(logits, logits_, (size_t) n_vocab_ * 4)) {
         err = "plain prompt: reading the logits failed";
