@@ -42,10 +42,17 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
     - Default FP32 indexer / 384 MiB reserve: GPU 2 reached `250/256` experts (~171 MiB short), falling back to serial prefill and disk swaps.
     - With `--qsa-idx f16 --vram-reserve-mib 224`: **100% VRAM residency** (`256/256`, 0 MB file reads, GPU 2 `prompt_dev_(64)`): `short` **107.8 tok/s** decode; `ctx_4096` **895 tok/s** pp / **90.9 tok/s** dec; `ctx_16384` **918 tok/s** / **85.6 tok/s**; `ctx_32768` **919 tok/s** / **98.5 tok/s**; `needle_8k` **882 tok/s** / **103.9 tok/s** (exact retrieval).
     - With `--qsa-idx f16 --vram-reserve-mib 192`: **100% VRAM residency** (`256/256`, 0 MB file reads, GPU 0/1/2 chunks `512/256/128`): `short` **109.0 tok/s** decode; `ctx_4096` **1,260 tok/s** pp / **88.0 tok/s** dec; `ctx_16384` **1,317 tok/s** / **83.3 tok/s**; `ctx_32768` **1,325 tok/s** / **95.5 tok/s**; `needle_8k` **1,278 tok/s** / **104.2 tok/s** (30/30 bit-identical to 192K FP32).
+- **Single-GPU regression checks:**
+  - **1x Arc Pro B65 (32 GiB, Ryzen 9 5950X, icpx 2026.2, 256K, `--kv int8 --spec 3`, `237/256` VRAM slots, 0 MB file reads, clean kernel log):**
+    - GPU routed expert latency dropped `0.021 ms` (`main`) -> `0.012 ms` (branch, 1.75x faster).
+    - Without profile (`main` -> branch): `short` decode `38.7` -> **59.7 tok/s** (128/128 bit-identical); `ctx_4096` `271` -> **1,068 tok/s** pp / `73.7` -> **75.6 tok/s** dec; `ctx_16384` `877` -> **1,179 tok/s** pp / `87.9` -> **91.5 tok/s** dec; `ctx_32768` `1,075` -> **1,143 tok/s** pp / `112.0` vs **110.9 tok/s** dec; `needle_8k` `1,145` -> **1,170 tok/s** pp (exact retrieval).
+    - With `--expert-profile` (branch): `short` **124.2 pp / 107.4 dec**, `ctx_4096` **1,076 pp / 106.0 dec**, `ctx_16384` **1,113 pp / 80.1 dec**, `ctx_32768` **1,099 pp / 103.1 dec**, `needle_8k` **1,145 pp / 97.0 dec**.
+  - **1x Arc B580 (12 GiB, spilling `76/256` slots, `--kv int8 --max-context 16384 --spec 3 --mmap-experts`):** 64/64 tokens bit-identical to 3x B580 (`short`), clean kernel log.
+  - **Small-card / non-XMX fallback (`STRATA_VRAM_LIMIT_MIB=8192 STRATA_MAX_ALLOC_MIB=4096 STRATA_NO_XMX=1`, 1x Arc B580, DP4a path, `40/256` slots):** 32/32 tokens bit-identical to 3x B580 (`short`), clean kernel log.
 - **Correctness & tests:**
   - Exact token-for-token identity verified on `short` (128/128) and `needle_8k` (30/30) for: serial vs pipelined prefill at identical 256-token chunks (`604.6 -> 1,693.5 tok/s`, 2.80x), `STRATA_EXP_MODE=0` vs mode-8 Q6_K/Q8_0, unfused vs fused `q4_mix`, and default `--qsa-idx f32` (flag omitted) at 192K.
   - All 17 built host + GPU parity tests (`ctest`, including `qsa_parity`, `glm5_parity`, `ds41_parity`, `minimax_parity` on Arc B580) passed.
-- **Unverified:** free and contrib-llvm modes with intel/llvm, Windows cross-build, remote segment (`--segment-last`), other GPU makers / smaller VRAM limits, GLM-5.3 / MiniMax pipelined prefill on real GPUs, and sustained HTTP serve load.
+- **Unverified:** free and contrib-llvm modes with intel/llvm, Windows cross-build, remote segment (`--segment-last`), non-Intel GPUs and integrated graphics (UHD 770), GLM-5.3 / MiniMax pipelined prefill on real GPUs, and sustained HTTP serve load.
 
 ## 2026-12-20: NemoChonk-Nano-95B-A7B UD-Q8_K_XL in the standalone xemaya-nemochonk engine on B65+B70 (verified, with the tg@3703 caveat)
 
