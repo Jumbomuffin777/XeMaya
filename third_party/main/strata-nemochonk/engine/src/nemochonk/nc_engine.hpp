@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "nc_config.hpp"
+#include "nc_conv_cache.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #ifdef NEMOCHONK_SYCL
 #include "sycl/include/nc_sycl_compat.hpp"
@@ -55,6 +56,8 @@ struct NcEngineOpts {
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
+    double conv_cache_gib = -1.0;       // XeMaya: --conv-cache-gb F: host-RAM conversation cache (-1=auto, 0=off)
+    int conv_cache_slots = 8;           // XeMaya: --conv-cache-slots N: max parked conversations in host RAM (0=off)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
 };
@@ -222,18 +225,15 @@ struct NcPrefixKvTracker {
 
     template <typename CheckpointVec>
     int find_best_checkpoint_idx(const int* token_ids, int max_match, bool mtp_loaded,
-                                 const CheckpointVec& checkpoints) const {
+                                 const CheckpointVec& checkpoints,
+                                 const std::vector<NcEmbedSpan>* req_spans = nullptr) const {
         int best_idx = -1;
         int best_pos = 0;
         for (size_t idx = 0; idx < checkpoints.size(); ++idx) {
             const auto& cp = checkpoints[idx];
             if (cp.pos <= best_pos || cp.pos > max_match) continue;
             if (!checkpoint_valid(cp, mtp_loaded)) continue;
-            bool match = true;
-            for (int i = 0; i < cp.pos; ++i) {
-                if (cp.tokens[(size_t)i] != token_ids[i]) { match = false; break; }
-            }
-            if (match) {
+            if (nc_embed_safe_limit(cp.tokens, cp.embed_spans, token_ids, max_match, req_spans) >= cp.pos) {
                 best_idx = (int)idx;
                 best_pos = cp.pos;
             }
@@ -296,9 +296,22 @@ public:
     bool save_prefix_checkpoint();
 
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
-    // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
+    // token to evaluate for logits). Restores GDP state from a checkpoint or swaps in a parked
+    // conversation from host RAM if needed (parking the outgoing live GPU conversation first), or
+    // resets to 0. When `embed_spans` is non-null, `-2` embedding sentinels require identical
+    // NcEmbedSpan provenance in both candidate and request.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
-    int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
+    int reuse_prefix(const int* token_ids, int prompt_len, std::string& err,
+                     const std::vector<NcEmbedSpan>* embed_spans = nullptr);
+
+    // XeMaya: record / invalidate image embedding span provenance for the active live sequence,
+    // and mark the live sequence unparkable after a prefill/decode error.
+    void record_embed_span(int start, int toks, const std::string& key);
+    void invalidate_active_embed_spans();
+    void mark_live_unparkable();
+    size_t conv_cache_budget_bytes() const;
+    size_t conv_cache_used_bytes() const;
+    size_t conv_cache_entries() const;
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
@@ -349,6 +362,8 @@ public:
     int max_chunk() const { return opts_.max_chunk; }
 
 private:
+    bool park_active_conversation();
+    bool restore_parked_conversation(const NcParkedConversation& parked, int cp_idx, std::string& err);
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err);
     bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,

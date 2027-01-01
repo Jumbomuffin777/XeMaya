@@ -77,7 +77,10 @@ hardening) changes `nc_engine_sycl.cpp` again -- already one of the five, so the
 differing files was unchanged at seven. Items 9 and 10 below (U3, 2026-12-21, XeMaya-only) make
 the vendored build compiler-portable (plain intel/llvm clang++ as well as icpx) and add the
 free-mode fallback: three more files differ from the `b28d3f708` base, taking the count to ten.
-Those ten files are therefore under LGPL-3.0-or-later
+Item 11 below (2026-12-26, XeMaya-only) adds the host-RAM multi-conversation prefix cache in
+XeMaya's own `nc_conv_cache.hpp` (LGPL-3.0-or-later) and updates `nc_main.cpp` (eleventh
+differing upstream file) along with already-counted `nc_engine.hpp` and `nc_engine_sycl.cpp`.
+Those mixed files are therefore under LGPL-3.0-or-later
 AND MIT (see `REUSE.toml`); every other vendored
 file is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception notice):
 
@@ -186,6 +189,21 @@ file is unchanged upstream MIT (dpct/ keeps its Apache-2.0 WITH LLVM-exception n
     archive this takes the differing-file count from seven to ten (the seven above plus
     `sycl/CMakeLists.txt`, `nc_mmproj.hpp`, and the new `cublas_compat_free.cpp`; `UPSTREAM.md`
     remains the other new XeMaya file).
+11. `engine/src/nemochonk/nc_conv_cache.hpp` (new XeMaya file, LGPL-3.0-or-later) +
+    `engine/src/nemochonk/nc_engine.hpp` + `engine/src/nemochonk/sycl/nc_engine_sycl.cpp` +
+    `engine/src/nemochonk/nc_main.cpp` (eleventh differing upstream file; 2026-12-26, XeMaya-only) --
+    host-RAM multi-conversation prefix cache. Previously `xemaya-nemochonk` held only a single
+    active KV sequence in VRAM, so alternating sessions evicted each other on every turn
+    (`reused=0`). `NcConvCache` in `nc_conv_cache.hpp` parks inactive conversations in host RAM
+    (all trunk DSA K/V/indexer caches + optional MTP DSA K/V/indexer cache + live GDP recurrent
+    state + `saved_last_h` + valid intra-conversation checkpoints `< live.pos` + optional
+    `NcEmbedSpan` image provenance) before `reset_state()` or a conversation switch, and restores
+    the longest matching parked live state or checkpoint (extracting the target before parking the
+    outgoing GPU state so a tight budget never evicts the entry being restored). Budget is
+    auto-sized from post-load `MemAvailable` (`min((avail - 8 GiB) / 4, 16 GiB)`, 0 when
+    `avail <= 8 GiB`, configurable via `--conv-cache-gb F|auto|off` and `--conv-cache-slots N`,
+    default 8), with a 4 GiB live-RAM safety floor and `std::bad_alloc` guard. Host unit tests
+    live in `tests/core/nemochonk_conv_cache_test.cpp`.
 
 ## Build result (2026-12-19, this host, oneAPI 2026.2)
 

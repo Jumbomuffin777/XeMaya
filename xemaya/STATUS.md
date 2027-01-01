@@ -54,6 +54,20 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
   - All 17 built host + GPU parity tests (`ctest`, including `qsa_parity`, `glm5_parity`, `ds41_parity`, `minimax_parity` on Arc B580) passed.
 - **Unverified:** free and contrib-llvm modes with intel/llvm, Windows cross-build, remote segment (`--segment-last`), non-Intel GPUs and integrated graphics (UHD 770), GLM-5.3 / MiniMax pipelined prefill on real GPUs, and sustained HTTP serve load.
 
+## 2026-12-26: NemoChonk host-RAM multi-conversation prefix cache (compile + host-test verified; live GPU swap unverified)
+
+- **What:** park inactive `xemaya-nemochonk` conversations in host RAM (`third_party/main/strata-nemochonk/engine/src/nemochonk/nc_conv_cache.hpp`, `nc_engine.hpp`, `sycl/nc_engine_sycl.cpp`, `nc_main.cpp`) so alternating sessions no longer evict the single GPU KV buffer back to `reused=0`:
+  - Parks trunk DSA K/V/indexer caches (`0..pos`), optional MTP DSA K/V/indexer cache (`0..mtp_pos`), live GDP conv/SSM states, `saved_last_h`, valid intra-conversation checkpoints (`cp.pos < live.pos`), and optional `NcEmbedSpan` provenance.
+  - Auto-sizes from post-load `MemAvailable` (`min((avail - 8 GiB) / 4, 16 GiB)`, 0 if `avail <= 8 GiB`, 4 GiB fallback if unavailable), configurable via `--conv-cache-gb F|auto|off` and `--conv-cache-slots N` (default 8), with a 4 GiB live-RAM floor, pre-allocated host buffers + `std::bad_alloc` guard + RAII stream sync before unwind on D2H copy error, RAII `live_parkable` clearing on `forward_input_impl` / `step_mtp_impl` failure, and extract-before-park swap ordering.
+  - `release.sh` still excludes the standalone NemoChonk engine and Intel runtime libraries; only the pure-C++ host test `nemochonk_conv_cache_test` is added to `host_tests`.
+- **Checked:**
+  - Host unit tests (`tests/core/nemochonk_conv_cache_test.cpp`): 44/44 checks passed under `g++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined` and `intel/llvm` `clang++ -std=c++20 -Wall -Wextra -Werror`.
+  - `intel/llvm` `clang++` builds of `third_party/main/strata-nemochonk` (all four modes): `contrib` AOT (`intel_gpu_bmg_g21,intel_gpu_bmg_g31`), `contrib` `spir64`, `free` (`-DSTRATA_SYCL_NO_ONEMKL=ON`) AOT, and `free` `spir64` all link cleanly (`ldd` shows 0 `libmkl` links in free mode, 5 in contrib; `--version` prints `strata-nemochonk 0.1.84` and `--help` lists both new flags on all four).
+  - oneAPI `icpx 2026.2` (`tools/xemaya/build_nemochonk.sh`, AOT `intel_gpu_bmg_g21,intel_gpu_bmg_g31`): built cleanly with zero new warnings in touched files; `env -i --version` and `--help` pass.
+  - Windows MSVC cross-build (`xemaya-win-build:1`, `cmake/toolchain-windows-msvc.cmake`, `intel/llvm` `clang++`, `-DSTRATA_SYCL_NO_ONEMKL=ON`, `spir64`): compiles and links PE32+ x86-64 `strata-nemochonk.exe` (3.1 MiB) with zero new warnings in touched files. Windows AOT link requires `ocloc.exe`, which is absent from the cross-build container image.
+  - `tools/lint/run.sh`: external linters (`shellcheck`, `clang-tidy`, `cppcheck`, `cmake-lint`, `codespell`, `gitleaks`, `reuse`) are not installed on the build host; `license_class.py` skipped without tag `v0.2.8`.
+- **Unverified:** formal two-session GPU parity run on Arc cards; Windows runtime execution.
+
 ## 2026-12-20: NemoChonk-Nano-95B-A7B UD-Q8_K_XL in the standalone xemaya-nemochonk engine on B65+B70 (verified, with the tg@3703 caveat)
 
 - **What:** serve Unsloth NemoChonk-Nano-95B-A7B-Preview UD-Q8_K_XL (2 shards) + external MTP Q8_0 head at depth 2,
