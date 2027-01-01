@@ -36,8 +36,9 @@ struct MoeWindowShape {
     int64_t n_embd = 0;
     int64_t n_expert = 0;
     int64_t k = 0;
-    int max_t = 1;          ///< tokens a window holds, 1..kVerifyMaxT
-    int groups = 1;         ///< token groups a window is cut into (1 or 2), each with its own plan and staging
+    int max_t = 1;            ///< tokens a window holds, 1..kVerifyMaxT
+    int groups = 1;           ///< token groups a window is cut into (1 or 2), each with its own plan and staging
+    bool no_staging = false;  ///< direct-only window: omit PCIe miss-staging blobs (kStagingBlobs * max_blob)
 };
 
 /// The VRAM expert tier the window reads: its slot arena and the residency table of the MoE layers.
@@ -54,6 +55,8 @@ public:
     MoeWindow& operator=(const MoeWindow&) = delete;
 
     bool init(const MoeWindowShape& shape, const MoeWindowTier& tier, std::string& err);
+    /// Exact device-arena bytes `init` allocates for `shape` (depends on `expert_layout()`).
+    static uint64_t device_bytes(const MoeWindowShape& shape);
 
     /// The running kernels of this device do not see the host's writes (doorbell_visible): the caller records the
     /// window as segments that end before each `experts`, and `serve` launches them (`set_segments`).

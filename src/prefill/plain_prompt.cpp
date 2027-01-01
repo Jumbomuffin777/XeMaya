@@ -48,8 +48,10 @@
 #include "plain_prompt.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -60,6 +62,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -124,6 +127,21 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
     const int64_t L = n_moe_, E = spec_.n_expert, n = cache_.slots();   // the live slots (--vram-elastic's shrinks)
     const uint64_t* off = cache_.slot_offsets();
     if (borrow_first_ >= 0 || off == nullptr || L <= 0 || n < 2) { err = "plain prompt: no tier to borrow from"; return false; }
+    // buffers of their own beside the tier: every expert stays in VRAM, so never borrow/evict slots
+    if (!prompt_dev_.at.empty() && prompt_dev_T_ >= 1) {
+        const int64_t want = T;
+        const int64_t pieces = (want + prompt_dev_T_ - 1) / prompt_dev_T_;   // even chunks: no short last one
+        T = (want + pieces - 1) / pieces;
+        uint64_t db = 0, hb = 0;
+        borrow_short_ = false;
+        borrowed_res_.clear();
+        borrow_first_ = n;
+        prompt_carve(T, pb_, nullptr, (uint8_t*) prompt_host_, db, hb, &prompt_dev_);
+        PromptGemm& g = prompt_gemm();
+        g.gemm.rebind(pb_.gemm_scratch, pb_.gemm_elems);
+        g.identity = false;
+        return true;
+    }
     // the chunk's device bytes from the tier's last slots: halved until they take at most the share lend_lowest
     // allows, within its last piece (the slots lie back to back only inside one)
     borrow_short_ = false;
@@ -138,19 +156,6 @@ bool PlainModel::prompt_borrow(int64_t T, std::string& err) {
         first = n;
         while (first > lowest && off[n] - off[first] < db) --first;
         if (off[n] - off[first] >= db) break;
-    }
-    // the buffers of their own when their chunk is no shorter than the borrowed one: no slot lent, prompt_return
-    // gives back none
-    if (!prompt_dev_.at.empty() && (T < least || std::min(want, prompt_dev_T_) >= T)) {
-        const int64_t pieces = (want + prompt_dev_T_ - 1) / prompt_dev_T_;   // even chunks: no short last one
-        T = (want + pieces - 1) / pieces;
-        borrowed_res_.clear();
-        borrow_first_ = n;
-        prompt_carve(T, pb_, nullptr, (uint8_t*) prompt_host_, db, hb, &prompt_dev_);
-        PromptGemm& g = prompt_gemm();
-        g.gemm.rebind(pb_.gemm_scratch, pb_.gemm_elems);
-        g.identity = false;
-        return true;
     }
     if (T < least) {
         err = "plain prompt: the VRAM tier is too small for the prompt's buffers (" + std::to_string(least) +
@@ -975,10 +980,83 @@ bool PlainModel::prompt_split(const int32_t* tokens, int64_t n, int64_t pos, int
         longest = std::max<int64_t>(1, std::min(std::max(longest, far_longest), std::min(cap, far_cap)));
     }
     bool ok = true;
-    for (int64_t c0 = 0; ok && c0 < n; c0 += longest) {
-        ok = prompt_step(tokens, n, pos, c0, c0 + longest, nullptr, out, logits, err);
-        if (ok && remote_ != nullptr)
-            ok = remote_->prompt_chunk(c0, c0 + longest, n, tail().hand_host_, out, logits, err);
+    // XeMaya: pipeline chunks across local GPUs concurrently when every stage holds all its experts in VRAM (direct_,
+    // so shared expert sources / CPU pool are never touched) and hand_host_ fits two double-buffered slots.
+    const std::vector<PlainModel*> c = chain();
+    static const bool pipe_env = [] {
+        const char* v = std::getenv("XEMAYA_PIPELINE_PROMPT");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    bool pipe_ok = pipe_env && remote_ == nullptr && c.size() >= 2;
+    int64_t pipe_step = std::min(longest, cap / 2);
+    for (PlainModel* st : c) {
+        pipe_ok = pipe_ok && st->direct_ && !st->ds_ && st->hand_host_ != nullptr;
+        pipe_step = std::min(pipe_step, st->pb_.T);
+    }
+    if (const char* ps = std::getenv("XEMAYA_PIPE_STEP"); ps != nullptr && ps[0] != 0) {
+        const int64_t v = std::strtoll(ps, nullptr, 10);
+        if (v >= 64) pipe_step = std::min(pipe_step, v);
+    } else if (pipe_ok && pipe_step > 512 && n / std::max<int64_t>(pipe_step, 1) < (int64_t) c.size() * 2) {
+        pipe_step /= 2;
+    }
+    const int64_t n_chunks = pipe_step > 0 ? (n + pipe_step - 1) / pipe_step : 0;
+    if (pipe_ok && pipe_step > 0 && cap >= 2 * pipe_step && n_chunks >= 2) {
+        const size_t S = c.size();
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<int64_t> done(S, -1);
+        std::vector<std::string> serr(S);
+        std::atomic<bool> failed{false};
+        std::vector<std::thread> workers;
+        workers.reserve(S);
+        for (size_t i = 0; i < S; ++i) {
+            workers.emplace_back([&, i] {
+                PlainModel* st = c[i];
+                const OnDevice on(st->dev_);
+                const size_t stride = (size_t) pipe_step * (size_t) st->hand_w_;
+                const size_t prev_stride = i > 0 ? (size_t) pipe_step * (size_t) c[i - 1]->hand_w_ : 0;
+                for (int64_t k = 0; k < n_chunks; ++k) {
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&] {
+                            if (failed.load(std::memory_order_acquire)) return true;
+                            const bool prev_ready = i == 0 || done[i - 1] >= k;
+                            const bool slot_free = i + 1 == S || done[i + 1] >= k - 2;
+                            return prev_ready && slot_free;
+                        });
+                        if (failed.load(std::memory_order_acquire)) break;
+                    }
+                    const int64_t c0 = k * pipe_step, c1 = std::min(n, c0 + pipe_step);
+                    const size_t slot = (size_t) (k & 1);
+                    st->hand_out_base_ = st->hand_host_ + slot * stride;
+                    const float* in_ptr = i == 0 ? nullptr : c[i - 1]->hand_host_ + slot * prev_stride;
+                    if (!st->prompt_chunks(tokens, n, pos, out, logits, serr[i], c0, c1, in_ptr)) {
+                        failed.store(true, std::memory_order_release);
+                        std::lock_guard<std::mutex> lk(mu);
+                        cv.notify_all();
+                        break;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        done[i] = k;
+                    }
+                    cv.notify_all();
+                }
+                st->hand_out_base_ = nullptr;
+            });
+        }
+        for (auto& w : workers) w.join();
+        if (failed.load(std::memory_order_acquire)) {
+            ok = false;
+            for (const std::string& e : serr)
+                if (!e.empty()) { err = e; break; }
+        }
+    } else {
+        for (int64_t c0 = 0; ok && c0 < n; c0 += longest) {
+            ok = prompt_step(tokens, n, pos, c0, c0 + longest, nullptr, out, logits, err);
+            if (ok && remote_ != nullptr)
+                ok = remote_->prompt_chunk(c0, c0 + longest, n, tail().hand_host_, out, logits, err);
+        }
     }
     if (remote_ != nullptr && remote_->connected() && !remote_->prompt_end(err2) && ok) { err = err2; ok = false; }
     if (!prompt_close(ok, err2) && ok) { err = err2; ok = false; }
@@ -1115,11 +1193,12 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
         const int64_t L = n_moe_;
         std::vector<int32_t> routes(disp_.usage.empty() ? 0 : (size_t) (L * P.T * K));
         const int64_t c_last = std::min(n, c_end);
+        float* hbase = hand_out_base_ != nullptr ? hand_out_base_ : hand_host_;
         if (!first())   // the rows handed on, into this stage's own pinned memory (and its rows out from there)
-            std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * N) * 4);
+            std::memcpy(hbase, hand_in, (size_t) ((c_last - c_begin) * N) * 4);
         for (int64_t c0 = c_begin; c0 < c_last; c0 += P.T) {
             const int64_t T = std::min<int64_t>(P.T, c_last - c0), p0 = pos + c0;
-            float* hand = hand_host_ != nullptr ? hand_host_ + (c0 - c_begin) * N : nullptr;
+            float* hand = hbase != nullptr ? hbase + (c0 - c_begin) * N : nullptr;
             // the chunk's inputs: embedding rows (a later stage: the rows handed on), per-token step counts and rotary
             // positions
             for (int64_t t = 0; t < T; ++t) {

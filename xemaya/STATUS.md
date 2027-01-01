@@ -11,11 +11,54 @@
 Updated 2026-11-10 (the hybrid segment, checked on the CPU device; then the handoff of 12:30 UTC: MiniMax-M3.1-Flash on the three Arc cards).
 https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the development host unless marked otherwise.
 
+## 2026-12-30: Qwen4-35B-A3B UD-Q6_K_XL tuned on 3x Arc B580 (branch `feat/qwen4-35b-q6-b580x3`)
+
+- **What changed:**
+  - **MTP-aware `--layer-split auto`** (`src/core/plain_model.cpp`): deducts the MTP layer's tensors and 2-bit draft head from the last GPU's room so `--layer-split auto` splits 40 trunk layers + MTP as `14 / 14 / 12+MTP` across 3x 12 GiB Arc B580 (`256/256` experts resident and `direct_` GPU expert planning on all three cards, 0 MB file reads; previously `13 / 14 / 13+MTP` left GPU 2 at `251/256`).
+  - **Multi-GPU batched & pipelined Qwen 4 prefill** (`src/core/plain_model.cpp`, `src/prefill/plain_prompt.cpp`, `src/prefill/plain_prompt_qwen4.cpp`, `src/prefill/plain_prompt_glm5.cpp`):
+    - wired the `hc * n_embd` stream hand-off into `prompt_chunks_qwen4` for local layer splits (previously forced through decode windows at ~47-209 tok/s);
+    - fixed `prompt_borrow` to always use dedicated `prompt_dev_` buffers when present instead of borrowing/evicting resident expert slots;
+    - skipped unused missed-expert staging/CPU buffers (`prompt_no_miss_`, ~227 MiB/GPU saved) when all local experts are GPU-resident;
+    - pipelined prompt chunks concurrently across local `direct_` stages using double-buffered `hand_host_` slots (`XEMAYA_PIPELINE_PROMPT=0` disables for A/B);
+    - collapsed the `max_t`-sliced QSA indexer key-pooling loop into `q4_idx_pool_chunk` (`src/kernels/xe/qwen4.cpp`) and parallelized host PLE table lookups (`q4_ple_rows` in `src/core/plain_qwen4.cpp`) for chunks of 64+ tokens.
+  - **Decode kernel fusion** (`src/kernels/xe/iq_kernels.cpp`, `src/kernels/xe/native_qsa.cpp`, `src/kernels/xe/qwen4.cpp`, `src/core/plain_qwen4.cpp`):
+    - enabled mode-8 `launch_native_gu_fused` and `launch_native_down_lds` for Q6_K (`14`) and Q8_0 (`8`) routed experts;
+    - fused the three `q8_1` activation quantizations in `q4_mix` (`native_qsa_rms_norm_grouped_q8_1`, `q4_hc_split_q8_1`, `q4_hc_mix_q8_1`), removing 240 kernel launches per decode token.
+  - **Optional FP16 QSA indexer keys (`--qsa-idx f32|f16`) & direct-mode `MoeWindow` staging trim** (`include/strata/core/moe_window.hpp`, `src/core/moe_window.cpp`, `src/core/plain_model.cpp`, `src/core/plain_qwen4.cpp`, `src/prefill/plain_prompt_qwen4.cpp`, `src/kernels/xe/qwen4.cpp`, `src/kernels/xe/qsa_select.cpp`, `src/program/plain_generate.cpp`):
+    - added opt-in `--qsa-idx f16` (default `f32`, bit-identical when omitted) storing `q4_ipool_` in FP16 (saving 16 MiB per attention layer at 256K = 64 MiB on GPU 2, 176 MiB across 3 cards) with FP16 scoring kernel `qsa_block_scores_f16`;
+    - omitted the unused `16 * max_blob` (~53 MiB) PCIe miss-staging allocation in `MoeWindow` and sized `window_b` from the direct arena when all local experts fit in VRAM without `--vram-elastic`.
+- **Measured (3x Arc B580, icpx 2026.3, `--layer-split auto` with `XEMAYA_SLOW_LINK_GPUS=1`, `--kv int8`, `--mmap-experts`, `safety_guard.sh`, 100% VRAM expert hit, 0 MB file reads, no kernel messages):**
+  - **131K context (`--max-context 131072`), `--spec 3`:**
+    - `short` (26 tok): decode **118.2 tok/s** (162/184 drafts)
+    - `ctx_1024`: prefill **1,300 tok/s**, decode **95.6 tok/s**
+    - `ctx_4096` (+3K): prefill **1,905 tok/s**, decode **105.2 tok/s**
+    - `ctx_8192` (+4K): prefill **2,057 tok/s**, decode **88.0 tok/s**
+    - `ctx_16384` (+8K): prefill **2,253 tok/s**, decode **88.4 tok/s**
+    - `ctx_32768` (+16K): prefill **2,404 tok/s**, decode **96.0 tok/s**
+    - `needle_8k` (8,067 tok cold): prefill **2,302 tok/s**, decode **103.9 tok/s**, exact needle retrieval
+  - **131K context, `--spec 0` (no drafts):** `short` decode **66.7 tok/s**; `ctx_8192` prefill **2,578 tok/s**, decode **65.2 tok/s**.
+  - **192K context (`--max-context 196608`), `--spec 3`:** 100% VRAM residency on all 3 cards (`256/256`); `ctx_4096` **1,650 tok/s** prefill / **84.2 tok/s** decode; `ctx_16384` **1,819 tok/s** / **88.6 tok/s**; `ctx_32768` **1,855 tok/s** / **98.8 tok/s**; `needle_8k` **1,789 tok/s** / **102.0 tok/s**.
+  - **256K context (`--max-context 262144`), `--spec 3`:**
+    - Default FP32 indexer / 384 MiB reserve: GPU 2 reached `250/256` experts (~171 MiB short), falling back to serial prefill and disk swaps.
+    - With `--qsa-idx f16 --vram-reserve-mib 224`: **100% VRAM residency** (`256/256`, 0 MB file reads, GPU 2 `prompt_dev_(64)`): `short` **107.8 tok/s** decode; `ctx_4096` **895 tok/s** pp / **90.9 tok/s** dec; `ctx_16384` **918 tok/s** / **85.6 tok/s**; `ctx_32768` **919 tok/s** / **98.5 tok/s**; `needle_8k` **882 tok/s** / **103.9 tok/s** (exact retrieval).
+    - With `--qsa-idx f16 --vram-reserve-mib 192`: **100% VRAM residency** (`256/256`, 0 MB file reads, GPU 0/1/2 chunks `512/256/128`): `short` **109.0 tok/s** decode; `ctx_4096` **1,260 tok/s** pp / **88.0 tok/s** dec; `ctx_16384` **1,317 tok/s** / **83.3 tok/s**; `ctx_32768` **1,325 tok/s** / **95.5 tok/s**; `needle_8k` **1,278 tok/s** / **104.2 tok/s** (30/30 bit-identical to 192K FP32).
+- **Single-GPU regression checks:**
+  - **1x Arc Pro B65 (32 GiB, Ryzen 9 5950X, icpx 2026.2, 256K, `--kv int8 --spec 3`, `237/256` VRAM slots, 0 MB file reads, clean kernel log):**
+    - GPU routed expert latency dropped `0.021 ms` (`main`) -> `0.012 ms` (branch, 1.75x faster).
+    - Without profile (`main` -> branch): `short` decode `38.7` -> **59.7 tok/s** (128/128 bit-identical); `ctx_4096` `271` -> **1,068 tok/s** pp / `73.7` -> **75.6 tok/s** dec; `ctx_16384` `877` -> **1,179 tok/s** pp / `87.9` -> **91.5 tok/s** dec; `ctx_32768` `1,075` -> **1,143 tok/s** pp / `112.0` vs **110.9 tok/s** dec; `needle_8k` `1,145` -> **1,170 tok/s** pp (exact retrieval).
+    - With `--expert-profile` (branch): `short` **124.2 pp / 107.4 dec**, `ctx_4096` **1,076 pp / 106.0 dec**, `ctx_16384` **1,113 pp / 80.1 dec**, `ctx_32768` **1,099 pp / 103.1 dec**, `needle_8k` **1,145 pp / 97.0 dec**.
+  - **1x Arc B580 (12 GiB, spilling `76/256` slots, `--kv int8 --max-context 16384 --spec 3 --mmap-experts`):** 64/64 tokens bit-identical to 3x B580 (`short`), clean kernel log.
+  - **Small-card / non-XMX fallback (`STRATA_VRAM_LIMIT_MIB=8192 STRATA_MAX_ALLOC_MIB=4096 STRATA_NO_XMX=1`, 1x Arc B580, DP4a path, `40/256` slots):** 32/32 tokens bit-identical to 3x B580 (`short`), clean kernel log.
+- **Correctness & tests:**
+  - Exact token-for-token identity verified on `short` (128/128) and `needle_8k` (30/30) for: serial vs pipelined prefill at identical 256-token chunks (`604.6 -> 1,693.5 tok/s`, 2.80x), `STRATA_EXP_MODE=0` vs mode-8 Q6_K/Q8_0, unfused vs fused `q4_mix`, and default `--qsa-idx f32` (flag omitted) at 192K.
+  - All 17 built host + GPU parity tests (`ctest`, including `qsa_parity`, `glm5_parity`, `ds41_parity`, `minimax_parity` on Arc B580) passed.
+- **Unverified:** free and contrib-llvm modes with intel/llvm, Windows cross-build, remote segment (`--segment-last`), non-Intel GPUs and integrated graphics (UHD 770), GLM-5.3 / MiniMax pipelined prefill on real GPUs, and sustained HTTP serve load.
+
 ## 2026-12-26: NemoChonk host-RAM multi-conversation prefix cache (compile + host-test verified; live GPU swap unverified)
 
 - **What:** park inactive `xemaya-nemochonk` conversations in host RAM (`third_party/main/strata-nemochonk/engine/src/nemochonk/nc_conv_cache.hpp`, `nc_engine.hpp`, `sycl/nc_engine_sycl.cpp`, `nc_main.cpp`) so alternating sessions no longer evict the single GPU KV buffer back to `reused=0`:
   - Parks trunk DSA K/V/indexer caches (`0..pos`), optional MTP DSA K/V/indexer cache (`0..mtp_pos`), live GDP conv/SSM states, `saved_last_h`, valid intra-conversation checkpoints (`cp.pos < live.pos`), and optional `NcEmbedSpan` provenance.
-  - Auto-sizes from post-load `MemAvailable` (`min((avail - 8 GiB) / 4, 16 GiB)`, 0 if `avail <= 8 GiB`, 4 GiB fallback if unavailable), configurable via `--conv-cache-gb F|auto|off` and `--conv-cache-slots N` (default 8), with a 4 GiB live-RAM floor, `std::bad_alloc` guard, and extract-before-park swap ordering.
+  - Auto-sizes from post-load `MemAvailable` (`min((avail - 8 GiB) / 4, 16 GiB)`, 0 if `avail <= 8 GiB`, 4 GiB fallback if unavailable), configurable via `--conv-cache-gb F|auto|off` and `--conv-cache-slots N` (default 8), with a 4 GiB live-RAM floor, pre-allocated host buffers + `std::bad_alloc` guard + RAII stream sync before unwind on D2H copy error, RAII `live_parkable` clearing on `forward_input_impl` / `step_mtp_impl` failure, and extract-before-park swap ordering.
   - `release.sh` still excludes the standalone NemoChonk engine and Intel runtime libraries; only the pure-C++ host test `nemochonk_conv_cache_test` is added to `host_tests`.
 - **Checked:**
   - Host unit tests (`tests/core/nemochonk_conv_cache_test.cpp`): 44/44 checks passed under `g++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined` and `intel/llvm` `clang++ -std=c++20 -Wall -Wextra -Werror`.
@@ -23,7 +66,7 @@ https://github.com/Jumbomuffin777/XeMaya. Every item below was run on the develo
   - oneAPI `icpx 2026.2` (`tools/xemaya/build_nemochonk.sh`, AOT `intel_gpu_bmg_g21,intel_gpu_bmg_g31`): built cleanly with zero new warnings in touched files; `env -i --version` and `--help` pass.
   - Windows MSVC cross-build (`xemaya-win-build:1`, `cmake/toolchain-windows-msvc.cmake`, `intel/llvm` `clang++`, `-DSTRATA_SYCL_NO_ONEMKL=ON`, `spir64`): compiles and links PE32+ x86-64 `strata-nemochonk.exe` (3.1 MiB) with zero new warnings in touched files. Windows AOT link requires `ocloc.exe`, which is absent from the cross-build container image.
   - `tools/lint/run.sh`: external linters (`shellcheck`, `clang-tidy`, `cppcheck`, `cmake-lint`, `codespell`, `gitleaks`, `reuse`) are not installed on the build host; `license_class.py` skipped without tag `v0.2.8`.
-- **Unverified:** live multi-session GPU park/restore parity run on Arc cards (the production route reloaded with `Conv cache: 16.00 GiB (8 slots)` active, but formal two-session GPU parity has not been recorded yet); Windows runtime execution.
+- **Unverified:** formal two-session GPU parity run on Arc cards; Windows runtime execution.
 
 ## 2026-12-20: NemoChonk-Nano-95B-A7B UD-Q8_K_XL in the standalone xemaya-nemochonk engine on B65+B70 (verified, with the tg@3703 caveat)
 

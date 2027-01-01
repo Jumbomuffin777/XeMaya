@@ -30,6 +30,10 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
                       int64_t active_blocks = -1);   ///< perf-review C-1: > 0 launches only this many blocks (the
                                                      ///< batch's largest n_bid + 1; not for a captured graph)
+/// Same as qsa_block_scores, reading FP16 pooled block keys (`--qsa-idx f16`); `dead` and accumulation stay FP32.
+void qsa_block_scores_f16(const uint16_t* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                          int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                          int64_t active_blocks = -1);
 
 /// The same scores for a verify window's rows (consecutive positions of one sequence, so their n_bid rise): one
 /// sub-group a block reads its key once for every row, and the four heads' lane sums reduce with the same pairings as

@@ -283,6 +283,51 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     finish(stream, e, "qsa_block_scores");
 }
 
+void qsa_block_scores_f16(const uint16_t* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                          int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                          int64_t active_blocks) {
+    if (nq <= 0) return;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535)
+        throw core::DeviceError("qsa_block_scores_f16: unsupported indexer geometry");
+    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    const size_t gx = size_t((reach + SCORE_WARPS - 1) / SCORE_WARPS);
+    const auto e = queue_for(stream).parallel_for(
+        sycl::nd_range<2>({size_t(nq), gx * SCORE_WARPS * WARP}, {1, SCORE_WARPS * WARP}),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t qi = int64_t(it.get_group(0));
+            const int32_t* st = steps + qi * kStepCount;
+            const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
+            const int64_t b = int64_t(it.get_group(1)) * SCORE_WARPS + int64_t(sg.get_group_linear_id());
+            if (b > n_bid || b >= max_blocks) return;   // uniform over the sub-group
+            const int lane = int(sg.get_local_linear_id());
+            float k0, k1, k2, k3;
+            if (b == n_bid) {
+                const float* kd = dead + lane * 4;
+                k0 = kd[0]; k1 = kd[1]; k2 = kd[2]; k3 = kd[3];
+            } else {
+                const uint16_t* kh = pooled + b * IDX_DIM + lane * 4;
+                k0 = (float) sycl::bit_cast<sycl::half>(kh[0]);
+                k1 = (float) sycl::bit_cast<sycl::half>(kh[1]);
+                k2 = (float) sycl::bit_cast<sycl::half>(kh[2]);
+                k3 = (float) sycl::bit_cast<sycl::half>(kh[3]);
+            }
+            const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
+            float score = 0.0f;
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float* q4 = q + h * IDX_DIM;
+                float d = k0 * q4[0] + k1 * q4[1] + k2 * q4[2] + k3 * q4[3];
+                for (int o = 16; o > 0; o >>= 1) d += sycl::permute_group_by_xor(sg, d, o);
+                score += d > 0.0f ? d : 0.0f;
+            }
+            if (lane == 0) {
+                if (b == n_bid && n_kv % R != 0) score += 1e9f;
+                scores[qi * max_blocks + b] = score;
+            }
+        });
+    finish(stream, e, "qsa_block_scores_f16");
+}
+
 void qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                            int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
     if (nq <= 0) return;
