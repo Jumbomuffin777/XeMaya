@@ -5249,8 +5249,10 @@ bool NcEngine::park_active_conversation() {
     }
 
     const auto t0 = std::chrono::steady_clock::now();
+    NcParkedConversation conv;
+    // Phase 1: pre-allocate all host buffers before issuing any async D2H DMA copies.
+    // If std::bad_alloc throws here, no GPU copy is in flight and `conv` unwinds safely.
     try {
-        NcParkedConversation conv;
         conv.live.pos = cur_pos_;
         conv.live.mtp_pos = mtp_pos;
         conv.live.tokens = active_tokens_;
@@ -5266,87 +5268,122 @@ bool NcEngine::park_active_conversation() {
 
         for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
             const auto& bw = impl_->blocks[(size_t)b];
-            auto& g = impl_->gpus[(size_t)bw.gpu_slot];
-            if (cudaSetDevice(g.dev_id) != 0) return false;
             if (bw.spec.mixer == MixerKind::DSA_MQA) {
                 const auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
                 auto& snap = conv.dsa_kv[(size_t)bw.spec.dsa_idx];
-                const size_t kv_b = (size_t)cur_pos_ * nc_kv_row_bytes(cfg_.head_dim, dc.kv_type);
-                const size_t idx_b = (size_t)cur_pos_ * idx_row_bytes;
-                snap.k.resize(kv_b);
-                snap.v.resize(kv_b);
-                snap.idx_k.resize(idx_b);
-                if (kv_b > 0) {
-                    if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.k.data(), dc.k_cache, kv_b)) != 0) return false;
-                    if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.v.data(), dc.v_cache, kv_b)) != 0) return false;
-                }
-                if (idx_b > 0) {
-                    if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.idx_k.data(), dc.idx_k_cache, idx_b)) != 0) return false;
-                }
+                snap.k.resize((size_t)cur_pos_ * nc_kv_row_bytes(cfg_.head_dim, dc.kv_type));
+                snap.v.resize((size_t)cur_pos_ * nc_kv_row_bytes(cfg_.head_dim, dc.kv_type));
+                snap.idx_k.resize((size_t)cur_pos_ * idx_row_bytes);
             } else if (bw.spec.mixer == MixerKind::GDP) {
-                const auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
                 auto& snap = conv.live.gdp[(size_t)bw.spec.gdp_idx];
                 snap.q_conv.resize(q_bytes);
                 snap.k_conv.resize(k_bytes);
                 snap.v_conv.resize(v_bytes);
                 snap.ssm.resize(s_bytes);
-                if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.q_conv.data(), gs.q_conv, q_bytes)) != 0) return false;
-                if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.k_conv.data(), gs.k_conv, k_bytes)) != 0) return false;
-                if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.v_conv.data(), gs.v_conv, v_bytes)) != 0) return false;
-                if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.ssm.data(), gs.ssm, s_bytes)) != 0) return false;
             }
         }
-
         if (impl_->mtp.loaded && mtp_pos > 0) {
-            auto& gm = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
-            if (cudaSetDevice(gm.dev_id) != 0) return false;
-            const auto& mc = impl_->mtp.cache;
-            const size_t kv_b = (size_t)mtp_pos * nc_kv_row_bytes(cfg_.head_dim, mc.kv_type);
+            const size_t kv_b = (size_t)mtp_pos * nc_kv_row_bytes(cfg_.head_dim, impl_->mtp.cache.kv_type);
             const size_t idx_b = (size_t)mtp_pos * idx_row_bytes;
             conv.mtp_kv.k.resize(kv_b);
             conv.mtp_kv.v.resize(kv_b);
             conv.mtp_kv.idx_k.resize(idx_b);
-            if (kv_b > 0) {
-                if (DPCT_CHECK_ERROR(gm.stream->memcpy(conv.mtp_kv.k.data(), mc.k_cache, kv_b)) != 0) return false;
-                if (DPCT_CHECK_ERROR(gm.stream->memcpy(conv.mtp_kv.v.data(), mc.v_cache, kv_b)) != 0) return false;
-            }
-            if (idx_b > 0) {
-                if (DPCT_CHECK_ERROR(gm.stream->memcpy(conv.mtp_kv.idx_k.data(), mc.idx_k_cache, idx_b)) != 0) return false;
-            }
         }
-
-        auto& gl = impl_->gpus.back();
-        if (cudaSetDevice(gl.dev_id) != 0) return false;
-        if (cudaMemcpyAsync(conv.live.saved_last_h.data(), gl.d_saved_last_h,
-                            (size_t)cfg_.dim * 2, cudaMemcpyDeviceToHost, gl.stream) != 0) return false;
-
-        for (auto& g : impl_->gpus) {
-            if (cudaSetDevice(g.dev_id) != 0) return false;
-            if (cudaStreamSynchronize(g.stream) != 0) return false;
-        }
-
-        conv.total_bytes = conv.compute_bytes();
-        const size_t parked_bytes = conv.total_bytes;
-        const int parked_pos = conv.live.pos;
-        const size_t parked_cps = conv.checkpoints.size();
-        impl_->conv_cache.commit_admit(std::move(conv));
-
-        if (!opts_.quiet) {
-            const double ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - t0).count();
-            std::fprintf(stderr, "[nc] conv_cache: parked %d tok (+%zu ckpts, %.1f MiB in %.1f ms | %zu/%zu slots, %.2f/%.2f GiB)\n",
-                         parked_pos, parked_cps, (double)parked_bytes / (1024.0 * 1024.0), ms,
-                         impl_->conv_cache.size(), impl_->conv_cache.max_slots(),
-                         (double)impl_->conv_cache.used_bytes() / (1024.0 * 1024.0 * 1024.0),
-                         (double)impl_->conv_cache.budget_bytes() / (1024.0 * 1024.0 * 1024.0));
-        }
-        return true;
     } catch (const std::bad_alloc&) {
         if (!opts_.quiet) {
             std::fprintf(stderr, "[nc] conv_cache: skipping park of %d tok (host allocation failed)\n", cur_pos_);
         }
         return false;
     }
+
+    // Phase 2: enqueue async D2H copies into pre-allocated buffers. Constructed after `conv`
+    // so reverse destruction order always synchronizes every GPU stream before `conv` frees
+    // any host memory, even on a mid-loop copy error or exception.
+    struct StreamSyncGuard {
+        std::vector<GpuCtx>& gpus;
+        bool armed = false;
+        ~StreamSyncGuard() {
+            if (!armed) return;
+            for (auto& g : gpus) {
+                if (cudaSetDevice(g.dev_id) == 0) {
+                    (void)cudaStreamSynchronize(g.stream);
+                }
+            }
+        }
+    } sync_guard{impl_->gpus, false};
+
+    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+        const auto& bw = impl_->blocks[(size_t)b];
+        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+        if (cudaSetDevice(g.dev_id) != 0) return false;
+        if (bw.spec.mixer == MixerKind::DSA_MQA) {
+            const auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
+            auto& snap = conv.dsa_kv[(size_t)bw.spec.dsa_idx];
+            if (!snap.k.empty()) {
+                sync_guard.armed = true;
+                if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.k.data(), dc.k_cache, snap.k.size())) != 0) return false;
+                if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.v.data(), dc.v_cache, snap.v.size())) != 0) return false;
+            }
+            if (!snap.idx_k.empty()) {
+                sync_guard.armed = true;
+                if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.idx_k.data(), dc.idx_k_cache, snap.idx_k.size())) != 0) return false;
+            }
+        } else if (bw.spec.mixer == MixerKind::GDP) {
+            const auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+            auto& snap = conv.live.gdp[(size_t)bw.spec.gdp_idx];
+            sync_guard.armed = true;
+            if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.q_conv.data(), gs.q_conv, q_bytes)) != 0) return false;
+            if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.k_conv.data(), gs.k_conv, k_bytes)) != 0) return false;
+            if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.v_conv.data(), gs.v_conv, v_bytes)) != 0) return false;
+            if (DPCT_CHECK_ERROR(g.stream->memcpy(snap.ssm.data(), gs.ssm, s_bytes)) != 0) return false;
+        }
+    }
+
+    if (impl_->mtp.loaded && mtp_pos > 0) {
+        auto& gm = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
+        if (cudaSetDevice(gm.dev_id) != 0) return false;
+        const auto& mc = impl_->mtp.cache;
+        if (!conv.mtp_kv.k.empty()) {
+            sync_guard.armed = true;
+            if (DPCT_CHECK_ERROR(gm.stream->memcpy(conv.mtp_kv.k.data(), mc.k_cache, conv.mtp_kv.k.size())) != 0) return false;
+            if (DPCT_CHECK_ERROR(gm.stream->memcpy(conv.mtp_kv.v.data(), mc.v_cache, conv.mtp_kv.v.size())) != 0) return false;
+        }
+        if (!conv.mtp_kv.idx_k.empty()) {
+            sync_guard.armed = true;
+            if (DPCT_CHECK_ERROR(gm.stream->memcpy(conv.mtp_kv.idx_k.data(), mc.idx_k_cache, conv.mtp_kv.idx_k.size())) != 0) return false;
+        }
+    }
+
+    auto& gl = impl_->gpus.back();
+    if (cudaSetDevice(gl.dev_id) != 0) return false;
+    sync_guard.armed = true;
+    if (cudaMemcpyAsync(conv.live.saved_last_h.data(), gl.d_saved_last_h,
+                        (size_t)cfg_.dim * 2, cudaMemcpyDeviceToHost, gl.stream) != 0) return false;
+
+    bool sync_ok = true;
+    for (auto& g : impl_->gpus) {
+        if (cudaSetDevice(g.dev_id) != 0) { sync_ok = false; continue; }
+        if (cudaStreamSynchronize(g.stream) != 0) { sync_ok = false; }
+    }
+    sync_guard.armed = false;
+    if (!sync_ok) return false;
+
+    conv.total_bytes = conv.compute_bytes();
+    const size_t parked_bytes = conv.total_bytes;
+    const int parked_pos = conv.live.pos;
+    const size_t parked_cps = conv.checkpoints.size();
+    impl_->conv_cache.commit_admit(std::move(conv));
+
+    if (!opts_.quiet) {
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[nc] conv_cache: parked %d tok (+%zu ckpts, %.1f MiB in %.1f ms | %zu/%zu slots, %.2f/%.2f GiB)\n",
+                     parked_pos, parked_cps, (double)parked_bytes / (1024.0 * 1024.0), ms,
+                     impl_->conv_cache.size(), impl_->conv_cache.max_slots(),
+                     (double)impl_->conv_cache.used_bytes() / (1024.0 * 1024.0 * 1024.0),
+                     (double)impl_->conv_cache.budget_bytes() / (1024.0 * 1024.0 * 1024.0));
+    }
+    return true;
 }
 
 bool NcEngine::restore_parked_conversation(const NcParkedConversation& parked, int cp_idx, std::string& err) {
@@ -5763,6 +5800,12 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     }
 
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
+    // Clear live_parkable on any mid-forward failure (covers both --serve and nc_http_server.hpp).
+    struct UnparkableOnFail {
+        bool& live_parkable;
+        bool committed = false;
+        ~UnparkableOnFail() { if (!committed) live_parkable = false; }
+    } park_guard{impl_->live_parkable, false};
     int done = 0;
     while (done < T) {
         int chunk = std::min(T - done, opts_.max_chunk);
@@ -6005,6 +6048,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
         }
     }
+    park_guard.committed = true;
     return true;
 }
 
@@ -6053,6 +6097,11 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     const int H = cfg_.dim;
     auto& gl = impl_->gpus.back();
     auto& m = impl_->mtp;
+    struct UnparkableOnFail {
+        bool& live_parkable;
+        bool committed = false;
+        ~UnparkableOnFail() { if (!committed) live_parkable = false; }
+    } park_guard{impl_->live_parkable, false};
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
 
     const int saved_pos = cur_pos_;
@@ -6084,6 +6133,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                 return false;
             }
             out_tokens.push_back(nxt);
+            park_guard.committed = true;
             return true;
         }
         // 1. Draft `req_depth` tokens sequentially using 1-layer MTP head
@@ -6328,6 +6378,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             }
         }
     }
+    park_guard.committed = true;
     return true;
 }
 

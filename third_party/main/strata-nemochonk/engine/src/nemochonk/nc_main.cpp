@@ -967,8 +967,7 @@ int main(int argc, char** argv) {
             }
             auto cur_prompt = make_prompt(pp_n);
             for (int rep = 0; rep < bench_repeats; ++rep) {
-                // XeMaya: park any outgoing text conversation before resetting for an image turn.
-                eng.reuse_prefix(nullptr, 0, err);
+                eng.reset_state();
                 eng.reset_stats();
                 int next_id = 0;
                 auto t0 = std::chrono::steady_clock::now();
